@@ -1,0 +1,90 @@
+---
+license: other
+license_name: openmdw-1.1
+license_link: LICENSE
+library_name: epicl
+pipeline_tag: tabular-regression
+base_model: nvidia/Kumo-Tabular
+tags:
+  - tabular
+  - tabular-regression
+  - in-context-learning
+  - uncertainty-quantification
+  - epistemic-uncertainty
+  - full-bayesian
+  - posterior
+  - joint-prediction
+---
+
+# EpICL
+
+EpICL is a tabular foundation model for regression that returns a **joint** predictive law over many test rows, and
+splits each row's uncertainty into its **epistemic** and **aleatoric** parts. It learns in context: it conditions on
+your training rows in one forward pass, with no training or tuning.
+
+It keeps the trunk of [Kumo-Tabular](https://huggingface.co/nvidia/Kumo-Tabular) frozen and retrains a copy of its last
+two in-context layers to output a Student-t process over the test rows, in a space warped row by row. The latent models
+(EpICL-Lat) mix such processes through a latent variable (32 draws by default, `n_draws`).
+
+Paper: TODO (arXiv link). Code: TODO (GitHub link).
+
+## Usage
+
+```bash
+pip install epicl
+```
+
+```python
+from epicl import EpICLRegressor
+
+model = EpICLRegressor().fit(X_train, y_train)          # EpICL L; downloads its weights once
+mean = model.predict(X_test)
+lo, hi = model.predict_interval(X_test, coverage=0.9)
+sigma_e = model.predict_epistemic(X_test)               # reducible: shrinks with more rows
+sigma_a = model.predict_aleatoric(X_test)               # irreducible noise
+draws = model.sample_joint(X_test, n_samples=1000)      # joint draws, shape (1000, len(X_test))
+ll = model.joint_logpdf(X_test, y_test)                 # joint log-likelihood of the test labels
+```
+
+| Model | Code | Download |
+|---|---|---|
+| EpICL L | `EpICLRegressor()` | 0.94 GB |
+| EpICL S | `EpICLRegressor(size="small")` | 0.13 GB |
+| EpICL-Lat L | `EpICLRegressor(latent=True)` | 0.94 GB |
+| EpICL-Lat S | `EpICLRegressor(size="small", latent=True)` | 0.13 GB |
+
+`n_estimators` (8 by default) ensembles that many views of the table through Kumo-Tabular's preprocessing recipe, as
+Kumo-Tabular ensembles its estimators (the paper reports 1 and 16).
+
+`KumoEpiRegressor` (same parameters) keeps Kumo-Tabular's marginals and EpICL's dependence and split, through a
+copula: the paper's KumoL-Epi. Kumo-Tabular's weights are in this repository. `EpiCopulaRegressor` attaches the same
+dependence and split to the predictive quantiles of any other model.
+
+## Files
+
+| File | Content |
+|---|---|
+| `kumo-large.safetensors`, `kumo-small.safetensors` | Kumo-Tabular L and S's regressors as released by NVIDIA (revision v1.0.0), unchanged. |
+| `epicl-large/`, `epicl-small/`, `epicl-lat-large/`, `epicl-lat-small/` | Each model's retrained part (`model.safetensors`: the last two in-context layers, norm and head, and for the latent models the map of the latent variable; 19.2 M parameters on L, 4.9 M on S) and its settings (`config.json`). |
+
+Only the files of the model you pick are downloaded. Kumo-Tabular's weights are stored here, so this release keeps
+working whatever later happens to the upstream repository.
+
+## Licence
+
+These weights contain NVIDIA's Kumo-Tabular weights, released under the OpenMDW License 1.1, and are distributed
+under the same licence (see `LICENSE`).
+
+## Limitations
+
+- Regression only. Categorical columns are coded as ordinal codes. Missing values are handled as in Kumo-Tabular,
+  although EpICL's retrained layers saw none in training.
+- Conditioning on the training rows is exact, cubic in their number: fine up to about 10 000 rows. Beyond,
+  `EpICLRegressor(rff=1024)` makes it linear through random Fourier features, at the price of an approximate kernel.
+- `sample_joint` builds a dense covariance over all the rows it is given: a few thousand rows at most.
+- The epistemic / aleatoric split is a model estimate: see the paper for how well it is calibrated, depending on the
+  number of training rows.
+
+## Citation
+
+TODO

@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+# the weight folder built by scripts/export_weights.py goes to the Hub, not to git
+release_weights/
+*.safetensors
+# cluster helper, local only
+dev/
