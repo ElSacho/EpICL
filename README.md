@@ -9,7 +9,7 @@ rows **together** and tells **why** it is uncertain:
 - the split of each row's uncertainty into its **epistemic** part (what more data would remove) and its
   **aleatoric** part (the noise that stays).
 
-Paper: TODO. Weights: TODO (Hugging Face link).
+Paper: TODO. Weights: [PotoSacho/epicl](https://huggingface.co/PotoSacho/epicl) on the Hugging Face Hub.
 
 ## Install
 

@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-REPO_ID = "EpICL/EpICL"        # TODO at release: the Hub repository of the weights
+REPO_ID = "PotoSacho/epicl"    # the Hub repository of the weights
 REVISION = "v1.0.0"
 MODELS = {("large", False): "epicl-large", ("small", False): "epicl-small",
           ("large", True): "epicl-lat-large", ("small", True): "epicl-lat-small"}
