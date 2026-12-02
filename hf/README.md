@@ -26,7 +26,8 @@ It keeps the trunk of [Kumo-Tabular](https://huggingface.co/nvidia/Kumo-Tabular)
 two in-context layers to output a Student-t process over the test rows, in a space warped row by row. The latent models
 (EpICL-Lat) mix such processes through a latent variable (32 draws by default, `n_draws`).
 
-Paper: TODO (arXiv link). Code: TODO (GitHub link).
+Paper: *EpICL: Epistemic Tabular Foundation Models for Full Bayesian Inference* (arXiv link: TODO).
+Code: [ElSacho/EpICL](https://github.com/ElSacho/EpICL).
 
 ## Usage
 
@@ -53,8 +54,8 @@ ll = model.joint_logpdf(X_test, y_test)                 # joint log-likelihood o
 | EpICL-Lat L | `EpICLRegressor(latent=True)` | 0.94 GB |
 | EpICL-Lat S | `EpICLRegressor(size="small", latent=True)` | 0.13 GB |
 
-`n_estimators` (8 by default) ensembles that many views of the table through Kumo-Tabular's preprocessing recipe, as
-Kumo-Tabular ensembles its estimators (the paper reports 1 and 16).
+`n_estimators` (by default 16 for a large model, 8 for a small one) ensembles that many views of the table through
+Kumo-Tabular's preprocessing recipe, as Kumo-Tabular ensembles its estimators (the paper reports 1 and 16).
 
 `KumoEpiRegressor` (same parameters) keeps Kumo-Tabular's marginals and EpICL's dependence and split, through a
 copula: the paper's KumoL-Epi. Kumo-Tabular's weights are in this repository. `EpiCopulaRegressor` attaches the same
@@ -77,8 +78,10 @@ under the same licence (see `LICENSE`).
 
 ## Limitations
 
-- Regression only. Categorical columns are coded as ordinal codes. Missing values are handled as in Kumo-Tabular,
-  although EpICL's retrained layers saw none in training.
+- Classification is not optimal: the models are trained for regression. For class labels, EpICL's copula can be
+  attached to any classifier's probabilities (see the classification notebook of the code repository).
+- Categorical columns are coded as ordinal codes. Missing values are handled as in Kumo-Tabular, although EpICL's
+  retrained layers saw none in training.
 - Conditioning on the training rows is exact, cubic in their number: fine up to about 10 000 rows. Beyond,
   `EpICLRegressor(rff=1024)` makes it linear through random Fourier features, at the price of an approximate kernel.
 - `sample_joint` builds a dense covariance over all the rows it is given: a few thousand rows at most.
@@ -87,4 +90,11 @@ under the same licence (see `LICENSE`).
 
 ## Citation
 
-TODO
+```bibtex
+@article{braun2026epicl,
+  title   = {{EpICL}: Epistemic Tabular Foundation Models for Full {Bayesian} Inference},
+  author  = {Braun, Sacha and Jordan, Michael I. and Bach, Francis and Holzm{\"u}ller, David},
+  journal = {arXiv preprint arXiv:TODO},
+  year    = {2026}
+}
+```

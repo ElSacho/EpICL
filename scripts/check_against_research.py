@@ -217,7 +217,8 @@ def copula_check(size: str, latent: bool, run: str, xc, yc, ys, xq, weights: str
     from epi_eval.label_kumo import Kumo
     from epicl import KumoEpiRegressor
     rel = lambda u, v: float(np.max(np.abs(np.asarray(u) - np.asarray(v))) / max(np.max(np.abs(np.asarray(v))), 1e-12))
-    r = KumoEpiRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, weights=weights, device="cpu").fit(xc, yc)
+    r = KumoEpiRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, weights=weights, device="cpu",
+                         shared_trunk=False).fit(xc, yc)                # the research runs Kumo-Tabular whole
     o = r._law(xq, joint=True)
     p = o["parts"][0]
     P = dict(q=p["F"].q.numpy(), mean=o["mean"].numpy(), epi2=o["epi2"].numpy(), alea2=o["alea2"].numpy())

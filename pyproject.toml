@@ -16,7 +16,7 @@ license-files = [
     "src/epicl/_sdm/models/tabfm/LICENSE",
     "src/epicl/_sdm/third_party/tabpfn-extensions/LICENSE",
 ]
-authors = [{ name = "The EpICL authors" }]
+authors = [{ name = "Sacha Braun" }]
 requires-python = ">=3.11"
 keywords = ["tabular data", "foundation model", "in-context learning", "uncertainty", "epistemic uncertainty",
             "regression"]
@@ -43,7 +43,10 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest"]
 
-# [project.urls]  TODO at release: Homepage, Repository, Paper
+[project.urls]
+Repository = "https://github.com/ElSacho/EpICL"
+Weights = "https://huggingface.co/PotoSacho/epicl"
+# TODO at release: Paper
 
 [tool.hatch.version]
 path = "src/epicl/__init__.py"
@@ -52,7 +55,7 @@ path = "src/epicl/__init__.py"
 packages = ["src/epicl"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+include = ["/src", "/tests", "/README.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

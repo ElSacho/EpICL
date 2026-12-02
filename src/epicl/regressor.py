@@ -18,6 +18,7 @@ from .views import Views
 from .weights import MODELS, load, resolve
 
 _NETS: dict = {}
+N_ESTIMATORS = {"large": 16, "small": 8}                         # the default ensemble of each size
 # missing values pass the input checks (scikit-learn 1.6 renamed force_all_finite to ensure_all_finite)
 _ALLOW_NAN = {("ensure_all_finite" if "ensure_all_finite" in inspect.signature(check_array).parameters
                else "force_all_finite"): "allow-nan"}
@@ -60,11 +61,12 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         The trunk: Kumo-Tabular L (the paper's main model) or S (smaller and faster).
     latent : bool, default=False
         The latent model (EpICL-Lat): a mixture over a latent variable, for multimodal or table-level uncertainty.
-    n_estimators : int, default=8
+    n_estimators : int, optional
         The ensemble, as Kumo-Tabular's: estimator i sees the table through member i of Kumo-Tabular's default
         preprocessing recipe (numerical transforms, sign flips and shuffles of the columns, a sign flip of the target),
-        and the predictive law is the equal-weight mixture of the estimators' laws. 1: the raw table, one pass. The
-        paper reports 1 and 16. The cost grows linearly with it.
+        and the predictive law is the equal-weight mixture of the estimators' laws. 1: the raw table, one pass.
+        Default: 16 for a large model, 8 for a small one. The paper reports 1 and 16. The cost grows linearly with
+        it.
     n_draws : int, default=32
         The latent models only: the draws of the latent variable (fixed by random_state), each a Student-t process, mixed
         by their evidence on the training rows. The paper uses 32. The cost grows linearly with it; fewer draws give a
@@ -108,7 +110,7 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
     embedding. The labels y must be observed.
     """
 
-    def __init__(self, size: str = "large", latent: bool = False, n_estimators: int = 8, n_draws: int = 32,
+    def __init__(self, size: str = "large", latent: bool = False, n_estimators: int | None = None, n_draws: int = 32,
                  rff: int | None = None, kv_cache: bool = False, jitter: float | None = None, device: str | None = None,
                  weights: str | None = None, random_state: int = 0, n_jobs: int | None = None, verbose: bool = False,
                  query_batch_size: int = 1024) -> None:
@@ -128,7 +130,8 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
 
     def fit(self, X, y) -> "EpICLRegressor":
         assert (self.size, bool(self.latent)) in MODELS, f"size must be 'large' or 'small', got {self.size!r}"
-        assert int(self.n_estimators) >= 1, f"n_estimators must be at least 1, got {self.n_estimators}"
+        n_estimators = int(N_ESTIMATORS[self.size] if self.n_estimators is None else self.n_estimators)
+        assert n_estimators >= 1, f"n_estimators must be at least 1, got {self.n_estimators}"
         assert int(self.n_draws) >= 1, f"n_draws must be at least 1, got {self.n_draws}"
         assert self.rff is None or int(self.rff) >= 1, f"rff must be None or a number of features, got {self.rff}"
         self.encoder_ = TableEncoder().fit(X)
@@ -145,14 +148,16 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         self.device_ = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         # the parameters take effect here: a later set_params changes nothing until the next fit
         self.fit_ = dict(size=self.size, latent=bool(self.latent), weights=self.weights, n_draws=int(self.n_draws),
-                         rff=self.rff and int(self.rff), seed=int(self.random_state))
+                         rff=self.rff and int(self.rff), seed=int(self.random_state),
+                         shared=bool(getattr(self, "shared_trunk", False)))
         self._cache, self.contexts_ = None, None
         with _threads(self.n_jobs):
-            self.views_ = Views(X, self.y_, int(self.n_estimators), self.fit_["seed"])
+            self.views_ = Views(X, self.y_, n_estimators, self.fit_["seed"])
             net = self._net()                                     # download / load now, not at the first predict
             self.jitter_ = net.config["train_jitter"] if self.jitter is None else self.jitter
             if self.kv_cache:
-                self.contexts_ = [net.context(xc, s * self.y_) for xc, s in zip(self.views_.xc, self.views_.sign)]
+                self.contexts_ = [net.context(xc, s * self.y_, self.fit_["shared"])
+                                  for xc, s in zip(self.views_.xc, self.views_.sign)]
         self._log(f"fit: {len(X)} rows, {self.views_.n} estimators{', context cached' if self.kv_cache else ''}", t0)
         return self
 
@@ -171,15 +176,18 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
 
     def _views(self, b: np.ndarray, joint: bool) -> list[dict]:
         """The law of each estimator's view at the rows b (model.EpICLNet.law), as a law of y: a view with a flipped
-        target reflected, its weights divided by the number of views."""
+        target reflected, its weights divided by the number of views. With a shared trunk, also q: Kumo-Tabular's
+        sorted quantiles of y from that view."""
         net, bins = self._net(), self._net().config["warp_bins"]
         ctxs = self.contexts_ or [None] * self.views_.n
         out = []
         for xc, s, xq, ctx in zip(self.views_.xc, self.views_.sign, self.views_.transform(b), ctxs):
             d = net.law(xc, s * self.y_, xq, self.jitter_, joint, self.fit_["n_draws"], self.fit_["rff"],
-                        self.fit_["seed"], ctx)
+                        self.fit_["seed"], ctx, self.fit_["shared"])
             if s < 0:                                               # this view predicts -y
                 d["mu"], d["wp"] = -d["mu"], gp.reflect(d["wp"], bins)
+            if "q" in d:
+                d["q"] = (s * d["q"]).sort(-1).values
             d["w"] = d["w"] / self.views_.n
             out.append(d)
         return out
@@ -365,6 +373,13 @@ class _MarginalCopula(EpICLRegressor):
         """One view of a plain head: the t copula (the paper's KumoL-Epi (1))."""
         return self.views_.n == 1 and not self.fit_["latent"]
 
+    @staticmethod
+    def _average(qs: list[torch.Tensor], trim: float = 0.2) -> torch.Tensor:
+        """The estimators' sorted quantiles (T, L) averaged as Kumo-Tabular averages its estimators: at each level, the
+        mean without the int(trim * M) lowest and the int(trim * M) highest of the M values."""
+        q, cut = torch.stack(qs).sort(0).values, int(trim * len(qs))
+        return q[cut:len(qs) - cut].mean(0)
+
     def _law(self, X, joint: bool = False) -> dict:
         X_raw = X
         blocks, key, X = self._blocks(X, joint)
@@ -372,13 +387,15 @@ class _MarginalCopula(EpICLRegressor):
             return self._cache
         bins, t0, parts = self._net().config["warp_bins"], time.time(), []
         with _threads(self.n_jobs):
-            q = self._quantiles(X_raw, X)
-            self._log(f"marginals: {len(X)} rows", t0)
+            if not self.fit_["shared"]:
+                q = self._quantiles(X_raw, X)
+                self._log(f"marginals: {len(X)} rows", t0)
             i0 = 0
             for j, b in enumerate(blocks):
-                F = copula.QuantileLaw(torch.as_tensor(q[i0:i0 + len(b)]))
-                i0 += len(b)
                 views = self._views(b, joint)
+                F = copula.QuantileLaw(self._average([v.pop("q") for v in views]) if self.fit_["shared"]
+                                       else torch.as_tensor(q[i0:i0 + len(b)]))
+                i0 += len(b)
                 if self._single_t():
                     d = views[0]
                     epi2, alea2 = copula.t_split(F, d["var_f"][0] / (d["var_f"][0] + d["noise"][0]), float(d["nu"][0]))
@@ -433,17 +450,33 @@ class _MarginalCopula(EpICLRegressor):
 class KumoEpiRegressor(_MarginalCopula):
     """KumoL-Epi / KumoS-Epi (latent=True: KumoL-Epi-Lat): Kumo-Tabular's marginals, EpICL's dependence and split.
 
-    The marginal law of each test row is Kumo-Tabular's (its 999 quantiles, by its own recipe and ensemble of
-    ``n_estimators`` estimators, the same size as EpICL's trunk), so ``predict``, ``predict_std`` and
-    ``predict_quantiles`` are Kumo-Tabular's. The ranks of the rows follow EpICL's law (the copula): one view of a
+    The marginal law of each test row is Kumo-Tabular's (its 999 quantiles, from an ensemble of ``n_estimators``
+    estimators, the same size as EpICL's trunk), so ``predict``, ``predict_std`` and ``predict_quantiles`` are
+    Kumo-Tabular's. The ranks of the rows follow EpICL's law (the copula): one view of a
     plain head is its t copula (nu + n degrees of freedom); several views (``n_estimators``) or a latent model mix the
     copulas of the views, each view's draws ranked under that view's own marginal. The epistemic part of each row's
     variance is EpICL's, carried through the copula and scaled to Kumo-Tabular's variance:
     ``predict_epistemic() ** 2 + predict_aleatoric() ** 2 == predict_std() ** 2``.
 
-    Same parameters as EpICLRegressor; ``n_estimators`` sets both Kumo-Tabular's ensemble and EpICL's views (the paper
-    reports 1 and 16) and ``random_state`` seeds Kumo-Tabular's estimators too.
+    Parameters
+    ----------
+    shared_trunk : bool, default=True
+        Read Kumo-Tabular's marginals off EpICL's pass of the trunk. Each estimator runs the trunk once, on its view
+        of the table, and Kumo-Tabular's own last layers and quantile head run on it next to EpICL's. The estimators'
+        quantiles are averaged as Kumo-Tabular averages its estimators, and with ``kv_cache`` the marginals too run the
+        test rows only. False: Kumo-Tabular runs whole a second time, by its own recipe and ensemble of
+        ``n_estimators`` estimators, seeded by ``random_state`` too. This takes about one and a half times as long.
+    The other parameters are those of EpICLRegressor; ``n_estimators`` sets both Kumo-Tabular's ensemble and EpICL's
+    views (the paper reports 1 and 16).
     """
+
+    def __init__(self, size: str = "large", latent: bool = False, n_estimators: int | None = None, n_draws: int = 32,
+                 rff: int | None = None, kv_cache: bool = False, jitter: float | None = None, device: str | None = None,
+                 weights: str | None = None, random_state: int = 0, n_jobs: int | None = None, verbose: bool = False,
+                 query_batch_size: int = 1024, shared_trunk: bool = True) -> None:
+        super().__init__(size, latent, n_estimators, n_draws, rff, kv_cache, jitter, device, weights, random_state,
+                         n_jobs, verbose, query_batch_size)
+        self.shared_trunk = shared_trunk
 
     def _quantiles(self, X_raw, X: np.ndarray) -> np.ndarray:
         return self._net().marginals(self.X_, self.y_, X, self.views_.n, self.fit_["seed"])
@@ -477,7 +510,7 @@ class EpiCopulaRegressor(_MarginalCopula):
     """
 
     def __init__(self, marginals=None, fit_marginals: bool = True, n_quantiles: int = 999, size: str = "large",
-                 latent: bool = False, n_estimators: int = 8, n_draws: int = 32, rff: int | None = None,
+                 latent: bool = False, n_estimators: int | None = None, n_draws: int = 32, rff: int | None = None,
                  kv_cache: bool = False, jitter: float | None = None, device: str | None = None,
                  weights: str | None = None, random_state: int = 0, n_jobs: int | None = None, verbose: bool = False,
                  query_batch_size: int = 1024) -> None:

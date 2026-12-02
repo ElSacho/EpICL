@@ -65,6 +65,7 @@ class EpICLNet(nn.Module):
         self.tail.load_state_dict(tail, assign=True)
         n = len(self.net.icl_block.layers)
         self.frozen = list(self.net.icl_block.layers[:n - config["unfreeze"]])   # the tail runs in place of the others
+        self.own = list(self.net.icl_block.layers[n - config["unfreeze"]:])      # Kumo's own, for its marginals
         self.kv = self.net.icl_block.kv_heads if config["kv_fix"] else None      # Kumo's grouped KV heads, as trained
         self.requires_grad_(False)                                                 # inference only: no autograd graph
         self.to(self.device).eval()
@@ -89,11 +90,12 @@ class EpICLNet(nn.Module):
         return h
 
     @torch.no_grad()
-    def context(self, xc: np.ndarray, yc: np.ndarray) -> dict:
+    def context(self, xc: np.ndarray, yc: np.ndarray, kumo: bool = False) -> dict:
         """The context's share of the frozen trunk, recorded once (kv_cache): its standardisation, Kumo's row-embedding
         cache (record, then replay), the key / value projections of every frozen ICL layer (the first kv heads of Kumo
         L, repeated at use, as icl_layer), and the tail inputs of the context rows and of their copies read as queries.
-        It depends on the context alone: every query row attends to the context rows only."""
+        It depends on the context alone: every query row attends to the context rows only. kumo: also the projections
+        of Kumo's own last layers, for quantiles()."""
         from ._sdm.cache import Cache
         icl = self.net.icl_block
         x = torch.as_tensor(xc, dtype=torch.float32, device=self.device)[None]
@@ -105,24 +107,35 @@ class EpICLNet(nn.Module):
                                                         cache=ctx["cache"]))
         ctx["cache"].freeze()
         h = h + icl.y_lin(ys.unsqueeze(-1)).to(h.dtype)
-        ctx["kv"] = []
-        for layer in self.frozen:
-            h, (k, v) = layer(query=h, key_value=h, return_key_value=True)
-            ctx["rep"] = k.shape[-2] // self.kv if self.kv else 1             # query heads per kv head
-            ctx["kv"].append((k, v) if not self.kv else (k[..., :self.kv, :].contiguous(), v[..., :self.kv, :].contiguous()))
-        ctx["g_c"] = h
+        ctx["g_c"], ctx["kv"] = self._record(self.frozen, h)
         ctx["g_copies"] = self._queries(ctx, x)
+        if kumo:
+            ctx["own_kv"] = self._record(self.own, ctx["g_c"])[1]
         return ctx
+
+    def _record(self, layers: list, h: Tensor) -> tuple[Tensor, list]:
+        """The context rows h (1, n, D) through layers, and each layer's key / value projections of them: the first kv
+        heads only for Kumo L, with the number of query heads each one serves."""
+        kvs = []
+        for layer in layers:
+            h, (k, v) = layer(query=h, key_value=h, return_key_value=True)
+            kvs.append((k[..., :self.kv, :].contiguous(), v[..., :self.kv, :].contiguous(), k.shape[-2] // self.kv)
+                       if self.kv else (k, v, 1))
+        return h, kvs
+
+    def _replay(self, layers: list, kvs: list, h: Tensor) -> Tensor:
+        """Query rows h (1, T, D) through layers, against the recorded keys / values of the context."""
+        for layer, (k, v, rep) in zip(layers, kvs):
+            if rep > 1:
+                k, v = k.repeat_interleave(rep, -2), v.repeat_interleave(rep, -2)
+            h = layer(query=h, key_value=KVCacheEntry(key=k, value=v))
+        return h
 
     def _queries(self, ctx: dict, x: Tensor) -> Tensor:
         """The frozen trunk on query rows x (1, T, F) raw, against a recorded context: (1, T, D)."""
         h = self.net.row_project(self.net.row_embedding(((x - ctx["mu"]) / ctx["sd"]).clamp(-4, 4), x.new_zeros(1, 0),
                                                         ctx["mask"], cache=ctx["cache"]))
-        for layer, (k, v) in zip(self.frozen, ctx["kv"]):
-            if self.kv:
-                k, v = k.repeat_interleave(ctx["rep"], -2), v.repeat_interleave(ctx["rep"], -2)
-            h = layer(query=h, key_value=KVCacheEntry(key=k, value=v))
-        return h
+        return self._replay(self.frozen, ctx["kv"], h)
 
     @torch.no_grad()
     def head(self, g: Tensor, n: int) -> Tensor:
@@ -133,8 +146,23 @@ class EpICLNet(nn.Module):
         return t.head(t.norm(icl_layer(t.layers[-1], g, n, self.kv, last=True))).float()
 
     @torch.no_grad()
+    def quantiles(self, g: Tensor, n: int, ctx: dict | None = None) -> Tensor:
+        """Kumo-Tabular's 999 quantiles (T, 999) at the queries, in the labels as the trunk read them (standardised):
+        Kumo's own last layers, norm and quantile head on the tail's input g, the output of features()."""
+        icl = self.net.icl_block
+        assert self.kv == icl.kv_heads, "the trunk was not run with Kumo's own key / value heads"
+        if ctx is not None:
+            h = self._replay(self.own, ctx["own_kv"], g[:, n:g.shape[1] - n])
+        else:
+            h = g[:, :g.shape[1] - n]                                  # without the copies of the context
+            for layer in self.own[:-1]:
+                h = icl_layer(layer, h, n, self.kv)
+            h = icl_layer(self.own[-1], h, n, self.kv, last=True)
+        return icl.head(icl.norm(h))[0].float()
+
+    @torch.no_grad()
     def law(self, xc: np.ndarray, yc: np.ndarray, xq: np.ndarray, jit: float, joint: bool, n_draws: int = 32,
-            rff_dim: int | None = None, seed: int = 0, ctx: dict | None = None) -> dict:
+            rff_dim: int | None = None, seed: int = 0, ctx: dict | None = None, kumo: bool = False) -> dict:
         """The predictive law at the queries xq given the context (xc, yc), yc standardised: K weighted draws (K = 1 for
         a plain head), each a Student-t process in its own warped space z, float64 on the CPU:
             w (K,), nu (K,) posterior degrees of freedom, mu (K, T), var_f (K, T) function and noise (K, T) variances,
@@ -142,7 +170,8 @@ class EpICLNet(nn.Module):
         jit: the training jitter, on every Cholesky and on the targets' noise (the loss's jitter of the target block).
         n_draws: the latent draws z_k (a latent head only), from a generator seeded with seed (0 in the paper), as
         warp_hyper_infer. rff_dim: the kernel through that many random Fourier features (conditioning linear in n);
-        None: exact. ctx: the context recorded by context() (kv_cache), whose trunk then runs on the queries only."""
+        None: exact. ctx: the context recorded by context() (kv_cache), whose trunk then runs on the queries only.
+        kumo: also q (T, 999), Kumo-Tabular's quantiles of the labels from the same pass of the trunk (quantiles())."""
         c, n = self.config, len(yc)
         x = torch.as_tensor(np.concatenate([xc, xq]), dtype=torch.float32, device=self.device)[None]
         y = torch.as_tensor(yc, dtype=torch.float32, device=self.device)[None]
@@ -170,6 +199,8 @@ class EpICLNet(nn.Module):
             d = dict(w=torch.log_softmax(p["ev"], 0).exp(), nu=p["nu"], mu=p["mu"], var_f=p["var_f"], noise=p["noise"], wp=p["wp"])
             if joint:
                 d["cov"] = p["cov_f"]
+        if kumo:                                                             # back from the trunk's labels to yc's
+            d["q"] = self.quantiles(g, n, ctx) * y.std(unbiased=False).clamp_min(1e-3) + y.mean()
         if jit:                                                              # the loss's jitter of the target block
             d["noise"] = d["noise"] + jit * (d["var_f"] + d["noise"]).mean(-1, keepdim=True).clamp_min(1.0)
         return {k: v.detach().double().cpu() for k, v in d.items()}

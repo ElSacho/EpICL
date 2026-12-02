@@ -110,7 +110,8 @@ def test_n_estimators(latent, data):
 
 def test_default_ensemble(data):
     xc, yc, xq, _ = data
-    m = EpICLRegressor(size="small", weights=WEIGHTS, device="cpu").fit(xc, yc)   # the defaults: 8 estimators
+    assert EpICLRegressor(weights=WEIGHTS, device="cpu").fit(xc, yc).views_.n == 16   # the defaults: large, 16 estimators
+    m = EpICLRegressor(size="small", weights=WEIGHTS, device="cpu").fit(xc, yc)       # small: 8 estimators
     assert m.views_.n == 8 and len(m._law(xq)["parts"][0]["w"]) == 8
     e, a, sd = m.predict_epistemic(xq), m.predict_aleatoric(xq), m.predict_std(xq)
     assert np.allclose(e ** 2 + a ** 2, sd ** 2) and (e > 0).all()
@@ -337,3 +338,35 @@ def test_epi_copula_any_model(data):
         EpiCopulaRegressor(marginals=lambda X, a: np.zeros((len(X), 3)), **kw).fit(xc, yc).predict(xq)
     with pytest.raises(AssertionError):
         EpiCopulaRegressor(**kw).fit(xc, yc)
+
+
+@pytest.mark.parametrize("size,latent,M", [("small", False, 1), ("large", False, 1), ("large", False, 3), ("small", True, 2)])
+def test_shared_trunk(size, latent, M, data):
+    """KumoEpiRegressor's default, Kumo-Tabular's marginals from EpICL's pass of the trunk: a valid law, the same with
+    kv_cache, close to shared_trunk=False (Kumo-Tabular run whole a second time); with one estimator, Kumo's network
+    whole on the table as the trunk reads it."""
+    import torch
+    from epicl import KumoEpiRegressor
+    xc, yc, xq, _ = data
+    kw = dict(size=size, latent=latent, n_estimators=M, weights=WEIGHTS, device="cpu", query_batch_size=40)
+    ref = KumoEpiRegressor(shared_trunk=False, **kw).fit(xc, yc)
+    m = KumoEpiRegressor(**kw).fit(xc, yc)
+    c = KumoEpiRegressor(kv_cache=True, **kw).fit(xc, yc)
+    assert m.fit_["shared"] and not ref.fit_["shared"]
+    q = m.predict_quantiles(xq, (0.1, 0.5, 0.9))
+    assert np.isfinite(q).all() and (np.diff(q, axis=1) > 0).all()
+    assert np.allclose(m.predict_epistemic(xq) ** 2 + m.predict_aleatoric(xq) ** 2, m.predict_std(xq) ** 2)
+    for f in ("predict", "predict_std", "predict_epistemic"):
+        assert np.allclose(getattr(c, f)(xq), getattr(m, f)(xq), rtol=1e-4, atol=0), f
+    assert np.abs(m.predict(xq) - ref.predict(xq)).mean() < 0.3 * ref.predict_std(xq).mean()
+    assert np.isfinite(m.sample_joint(xq[:30], 20)).all() and np.isfinite(m.joint_logpdf(xq[:30], m.predict(xq[:30])))
+    if M > 1:
+        return
+    net, n = m._net(), len(yc)
+    x = torch.as_tensor(np.concatenate([xc, xq]), dtype=torch.float32)[None]
+    y = torch.as_tensor(m.y_, dtype=torch.float32)[None]
+    xs = ((x - x[:, :n].mean(1, keepdim=True)) / (x[:, :n].std(1, unbiased=False, keepdim=True) + 1e-6)).clamp(-4, 4)
+    with torch.no_grad():
+        whole = net.net(x=xs, y=(y - y.mean()) / y.std(unbiased=False), categorical_mask=torch.zeros(1, 5, dtype=torch.bool))[0]
+        part = net.quantiles(net.features(x, y), n)
+    assert torch.allclose(whole, part, atol=1e-4)
