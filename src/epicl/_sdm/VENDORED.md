@@ -20,6 +20,9 @@ Modifications made to the original files (Apache License 2.0, section 4(b)):
 - The pretrained-weight download (`KumoTabular(pretrained=True)`) is never called: `epicl` loads Kumo-Tabular's
   weights from its own release.
 
+Each of the 93 modified files says so under its header, in a line starting with `Modified by the EpICL authors`. The
+19 other Python files are unchanged copies.
+
 Third-party code inside this copy, with its licence:
 
 - `nn/scaling.py`: derived from TabICLv2, BSD 3-Clause, `models/tabiclv2/LICENSE`.
