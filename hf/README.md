@@ -18,9 +18,11 @@ tags:
 
 # EpICL
 
-EpICL is a tabular foundation model for regression that returns a **joint** predictive law over many test rows, and
-splits each row's uncertainty into its **epistemic** and **aleatoric** parts. It learns in context: it conditions on
-your training rows in one forward pass, with no training or tuning.
+EpICL is a tabular foundation model for regression that predicts a **posterior over P(Y | X)**, the law of the label
+given the features. From your training rows, it does not return one estimate of this law but a distribution over what
+the law can be. This gives a **joint** predictive law over many test rows, and the split of each row's uncertainty into
+its **epistemic** and **aleatoric** parts. It learns in context: it conditions on your training rows in one forward
+pass, with no training or tuning.
 
 It keeps the trunk of [Kumo-Tabular](https://huggingface.co/nvidia/Kumo-Tabular) frozen and retrains a copy of its last
 two in-context layers to output a Student-t process over the test rows, in a space warped row by row. The latent models
@@ -38,13 +40,15 @@ pip install epicl
 ```python
 from epicl import EpICLRegressor
 
-model = EpICLRegressor().fit(X_train, y_train)          # EpICL L; downloads its weights once
+model = EpICLRegressor().fit(X_train, y_train)                  # EpICL L; downloads its weights once
 mean = model.predict(X_test)
-lo, hi = model.predict_interval(X_test, coverage=0.9)
-sigma_e = model.predict_epistemic(X_test)               # reducible: shrinks with more rows
-sigma_a = model.predict_aleatoric(X_test)               # irreducible noise
-draws = model.sample_joint(X_test, n_samples=1000)      # joint draws, shape (1000, len(X_test))
-ll = model.joint_logpdf(X_test, y_test)                 # joint log-likelihood of the test labels
+lo, hi = model.predict_interval(X_test, coverage=0.9)           # where a new label will fall
+f_lo, f_hi = model.predict_mean_interval(X_test, coverage=0.9)  # where E[y | x] itself lies
+f_q = model.predict_mean_quantiles(X_test, (0.05, 0.5, 0.95))   # any quantiles of E[y | x], shape (len(X_test), 3)
+sigma_e = model.predict_epistemic(X_test)                       # reducible: shrinks with more rows
+sigma_a = model.predict_aleatoric(X_test)                       # irreducible noise
+draws = model.sample_joint(X_test, n_samples=1000)              # joint draws, shape (1000, len(X_test))
+ll = model.joint_logpdf(X_test, y_test)                         # joint log-likelihood of the test labels
 ```
 
 | Model | Code | Download |
@@ -80,8 +84,7 @@ under the same licence (see `LICENSE`).
 
 - Classification is not optimal: the models are trained for regression. For class labels, EpICL's copula can be
   attached to any classifier's probabilities (see the classification notebook of the code repository).
-- Categorical columns are coded as ordinal codes. Missing values are handled as in Kumo-Tabular, although EpICL's
-  retrained layers saw none in training.
+- Categorical columns are coded as ordinal codes. Missing values are handled as in Kumo-Tabular.
 - Conditioning on the training rows is exact, cubic in their number: fine up to about 10 000 rows. Beyond,
   `EpICLRegressor(rff=1024)` makes it linear through random Fourier features, at the price of an approximate kernel.
 - `sample_joint` builds a dense covariance over all the rows it is given: a few thousand rows at most.

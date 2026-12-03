@@ -1,8 +1,9 @@
 # EpICL
 
-EpICL is a tabular foundation model for regression. Like other tabular foundation models, it needs no training and no
-tuning: it reads your training rows and predicts the test rows in one forward pass. Unlike them, it predicts the test
-rows **together** and tells **why** it is uncertain:
+EpICL is a tabular foundation model for regression that predicts a **posterior over P(Y | X)**, the law of the label
+given the features. From your training rows, it does not return one estimate of this law but a distribution over what
+the law can be. It needs no training and no tuning: it reads your training rows and predicts the test rows in one
+forward pass. The posterior gives what one law per row cannot:
 
 - a **joint** predictive law over all the test rows, not one law per row: you can draw them together, and ask
   questions about sums, averages, differences or whole curves;
@@ -26,13 +27,14 @@ Hub at the first `fit` (1 GB for a large model, 0.13 GB for a small one). A GPU 
 ```python
 from epicl import EpICLRegressor
 
-model = EpICLRegressor().fit(X_train, y_train)           # no training: the rows are only stored
+model = EpICLRegressor().fit(X_train, y_train)                  # no training: the rows are only stored
 
-mean = model.predict(X_test)                             # E[y | x]
-lo, hi = model.predict_interval(X_test, coverage=0.9)    # where a new label will fall
-sigma_e = model.predict_epistemic(X_test)                # uncertainty on the function: shrinks with more rows
-sigma_a = model.predict_aleatoric(X_test)                # noise of the labels: stays
-draws = model.sample_joint(X_test, n_samples=1000)       # (1000, len(X_test)) joint draws of the labels
+mean = model.predict(X_test)                                    # E[y | x]
+lo, hi = model.predict_interval(X_test, coverage=0.9)           # where a new label will fall
+f_lo, f_hi = model.predict_mean_interval(X_test, coverage=0.9)  # where E[y | x] itself lies
+sigma_e = model.predict_epistemic(X_test)                       # uncertainty on the function: shrinks with more rows
+sigma_a = model.predict_aleatoric(X_test)                       # noise of the labels: stays
+draws = model.sample_joint(X_test, n_samples=1000)              # (1000, len(X_test)) joint draws of the labels
 ```
 
 `X` is a NumPy array or a pandas DataFrame. Categorical columns (strings, categories, booleans) and missing values
@@ -93,7 +95,8 @@ preprocessing, and their predictive laws are averaged. The default is 16 for a l
 | **The split** | |
 | `predict_epistemic(X)` | σ_e: the uncertainty on the function E[y \| x] |
 | `predict_aleatoric(X)` | σ_a: the noise, with σ_e² + σ_a² = σ_t² |
-| `predict_mean_interval(X, coverage)` | the credible interval `(lower, upper)` of E[y \| x] itself (`predict_mean_quantiles` for other levels) |
+| `predict_mean_quantiles(X, alphas)` | quantiles of the posterior of E[y \| x], shape `(len(X), len(alphas))` |
+| `predict_mean_interval(X, coverage)` | the central credible interval `(lower, upper)` of E[y \| x] itself |
 | **Several rows together** | |
 | `sample_joint(X, n_samples)` | joint draws of the labels of all the rows; with `noise=False`, joint draws of the function E[y \| x] |
 | `predict_cov(X)` | the covariance between the rows; with `noise=False`, the covariance of the function alone |
@@ -167,11 +170,6 @@ training rows, more so with fewer features.
 A missing cell of `X` is left to the network, which treats it as Kumo-Tabular does: it reads the mean of the column
 over the training rows, plus a learned missingness embedding. A query with a missing cell gets a wider law rather than
 a wrong one. The labels `y` must be observed.
-
-EpICL's retrained layers saw no missing value in training, so we compared this treatment with median imputation, with
-the large models, 8 estimators and 500 training rows. On 10 real tables with missing values, the two score the same. On 8 complete
-tables with 20% of the cells removed at random, the network's own treatment is better: for `EpICLRegressor`, the RMSE
-is lower on every table (by 0.03 ± 0.02 standard deviations of the labels) and so is the NLL per row (by 0.09 ± 0.08).
 
 ## How it works
 
