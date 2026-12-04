@@ -8,6 +8,9 @@ base_model: nvidia/Kumo-Tabular
 tags:
   - tabular
   - tabular-regression
+  - tabular-foundation-model
+  - tfm
+  - etfm
   - in-context-learning
   - uncertainty-quantification
   - epistemic-uncertainty
@@ -28,7 +31,8 @@ It keeps the trunk of [Kumo-Tabular](https://huggingface.co/nvidia/Kumo-Tabular)
 two in-context layers to output a Student-t process over the test rows, in a space warped row by row. The latent models
 (EpICL-Lat) mix such processes through a latent variable (32 draws by default, `n_draws`).
 
-Paper: *EpICL: Epistemic Tabular Foundation Models for Full Bayesian Inference* (arXiv link: TODO).
+Paper: *EpICL: Epistemic Tabular Foundation Models for Full Bayesian Inference*
+([arXiv:2612.04473](https://arxiv.org/abs/2612.04473)).
 Code: [ElSacho/EpICL](https://github.com/ElSacho/EpICL).
 
 ## Usage
@@ -97,7 +101,7 @@ under the same licence (see `LICENSE`).
 @article{braun2026epicl,
   title   = {{EpICL}: Epistemic Tabular Foundation Models for Full {Bayesian} Inference},
   author  = {Braun, Sacha and Jordan, Michael I. and Bach, Francis and Holzm{\"u}ller, David},
-  journal = {arXiv preprint arXiv:TODO},
+  journal = {arXiv preprint arXiv:2612.04473},
   year    = {2026}
 }
 ```

@@ -46,7 +46,7 @@ test = ["pytest"]
 [project.urls]
 Repository = "https://github.com/ElSacho/EpICL"
 Weights = "https://huggingface.co/PotoSacho/epicl"
-# TODO at release: Paper
+Paper = "https://arxiv.org/abs/2612.04473"
 
 [tool.hatch.version]
 path = "src/epicl/__init__.py"

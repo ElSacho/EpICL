@@ -10,7 +10,8 @@ forward pass. The posterior gives what one law per row cannot:
 - the split of each row's uncertainty into its **epistemic** part (what more data would remove) and its
   **aleatoric** part (the noise that stays).
 
-Paper: *EpICL: Epistemic Tabular Foundation Models for Full Bayesian Inference* (arXiv link: TODO).
+Paper: *EpICL: Epistemic Tabular Foundation Models for Full Bayesian Inference*
+([arXiv:2612.04473](https://arxiv.org/abs/2612.04473)).
 Weights: [PotoSacho/epicl](https://huggingface.co/PotoSacho/epicl) on the Hugging Face Hub.
 
 ## Install
@@ -216,7 +217,7 @@ EPICL_WEIGHTS=release_weights pytest tests/
 @article{braun2026epicl,
   title   = {{EpICL}: Epistemic Tabular Foundation Models for Full {Bayesian} Inference},
   author  = {Braun, Sacha and Jordan, Michael I. and Bach, Francis and Holzm{\"u}ller, David},
-  journal = {arXiv preprint arXiv:TODO},
+  journal = {arXiv preprint arXiv:2612.04473},
   year    = {2026}
 }
 ```
