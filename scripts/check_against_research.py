@@ -1,5 +1,9 @@
 """Check that the package computes what the research code computes, model by model, on the same data, on CPU, each
-model at its training jitter (coverage.jitter on every Cholesky, coverage.loss_jit on the targets' noise).
+model at its training jitter (coverage.jitter on every Cholesky, coverage.loss_jit on the targets' noise). One
+difference by design: at the targets the research code scales the jitter by the mean variance of the block, the package
+by each row's own, so that a row's law does not depend on the rows predicted with it. set_jitter and loss_jit below put
+the package's jitter on the research code. Two research functions keep the block's own inside (bayes_risk.split_moments,
+ml_frozen.head_corr): their quantities are compared within 3 jitters, and exactly with --jitter 0.
 
 Research side: plot_run.load_run(run): KumoDeepGP for a plain head, warp_hyper_infer.WarpKztrunkModel (32 draws, seed 0)
 for a latent one. Compared, in the context-standardised y:
@@ -22,6 +26,11 @@ degrees of freedom of the classification experiments (ml_frozen.head_corr, kumo_
 against coverage.py's mix_intervals on the package's views, each through its copula_map (members_copula), scaled to
 Kumo's variance (predict_lat); a different quadrature (float32 grids there), so a looser tolerance. In both cases
 Kumo's CDF and density against TabICLv2's QuantileDistribution (run.py's law).
+--amortised: KumoEpiRegressor(amortised=True) against the trained copula it was exported from
+(kumo_copula.KumoCopulaGP, amortised, on kumo_deepgp.kumo_members): each estimator's inputs, target and sign, Kumo-Tabular's
+quantiles (epi_eval.label_kumo.Kumo, reseeded), each estimator's correlation and degrees of freedom
+(ml_frozen.head_corr, R + cop_jit I there, the same divided by 1 + cop_jit here), the copula term of
+ml_frozen.copula_part, and with one estimator the split of new_bayes_risk/run.py's copula_split.
 --tfm: EpiCopulaRegressor given TabICLv2's 999 quantiles (8 estimators) against the parts of the research TabICLv2-Epi
 (ml_baselines.EpiCopula): the marginal density and CDF of QuantileToDistribution, and the copula term of
 ml_frozen.copula_part on head_corr / head_dof. Plain models, one view.
@@ -51,16 +60,23 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 ALPHAS = np.array([0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99])
 
 
-def set_jitter(jit: float) -> None:
-    """coverage.jitter: jit x the mean diagonal (at least 1) on every Cholesky of the research GP code."""
+def set_jitter(jit: float, t: int = 0) -> None:
+    """coverage.jitter: jit x the mean diagonal (at least 1) on every Cholesky of the research GP code. On a block of
+    the t targets, the package's jitter instead: jit x each row's own diagonal (at least 1). The context has another
+    number of rows."""
     import tabiclv2.model.tabicl_deepgp as dgp
     chol = dgp.__dict__.setdefault("_chol_orig", dgp._chol)
-    dgp._chol = (lambda a: chol(a + jit * a.diagonal(dim1=-2, dim2=-1).mean(-1).clamp_min(1.0)[..., None, None]
-                                * torch.eye(a.shape[-1], dtype=a.dtype))) if jit else chol
+
+    def jittered(a):
+        d = a.diagonal(dim1=-2, dim2=-1)
+        return chol(a + jit * torch.diag_embed(d.clamp_min(1.0) if a.shape[-1] == t else
+                                               d.mean(-1, keepdim=True).clamp_min(1.0).expand_as(d)))
+    dgp._chol = jittered if jit else chol
 
 
 def loss_jit(f2, s2, jit: float):
-    return s2 + jit * (f2 + s2).mean(-1, keepdim=True).clamp_min(1.0)
+    """The loss's jitter of the targets on their noise, row by row (the package's; coverage.loss_jit: the block's mean)."""
+    return s2 + jit * (f2 + s2).clamp_min(1.0)
 
 
 def members(run: str, xc, ys, xq, jit: float, draws: int, M: int) -> dict:
@@ -69,7 +85,7 @@ def members(run: str, xc, ys, xq, jit: float, draws: int, M: int) -> dict:
     from ml_members import recipe_members, reflect
     from plot_run import load_run
     from tabiclv2.model.warp_hyper_infer import grid_mean, grid_quantiles, mixture_grid
-    set_jitter(jit)
+    set_jitter(jit, len(xq))
     cwd = os.getcwd()
     os.chdir(RESEARCH)
     try:
@@ -114,7 +130,7 @@ def research(run: str, xc, ys, xq, jit: float, draws: int, rff: int | None, yt=N
     from tabiclv2.model.tabicl_deepgp import gp_moments, gp_params, gp_warp, strip_warp, t_quantiles
     from tabiclv2.model.warp import warp_inverse
     from tabiclv2.model.warp_hyper_infer import grid_mean, grid_quantiles, mixture_grid
-    set_jitter(jit)
+    set_jitter(jit, len(xq))
     cwd = os.getcwd()
     os.chdir(RESEARCH)
     try:
@@ -181,10 +197,11 @@ def research(run: str, xc, ys, xq, jit: float, draws: int, rff: int | None, yt=N
     return {k: v.detach().double().cpu().numpy() if torch.is_tensor(v) else v for k, v in R.items()}
 
 
-def package(size: str, latent: bool, xc, yc, xq, weights: str, draws: int, rff: int | None, M: int = 1, yt=None) -> dict:
+def package(size: str, latent: bool, xc, yc, xq, weights: str, draws: int, rff: int | None, M: int = 1, yt=None,
+            jit: float | None = None) -> dict:
     from epicl import EpICLRegressor, law
     r = EpICLRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, rff=rff, weights=weights,
-                       device="cpu").fit(xc, yc)
+                       device="cpu", jitter=jit).fit(xc, yc)
     o = r._law(xq, joint=True)
     d = o["parts"][0]
     bins = r._net().config["warp_bins"]
@@ -200,12 +217,15 @@ def package(size: str, latent: bool, xc, yc, xq, weights: str, draws: int, rff: 
     return {k: v.numpy() for k, v in P.items()}
 
 
-def tol_of(k: str, latent: bool, lat_rff: bool) -> float:
+def tol_of(k: str, latent: bool, lat_rff: bool, jit: float = 0.0) -> float:
     """The tolerance of quantity k. float32 head outputs: a latent's draws run in chunks of 4 here, all at once in
     warp_hyper_infer, and the BLAS of some CPUs rounds the two batch shapes differently (seen on one cluster: 4e-6, and 1e-5
-    on the weights, a softmax of the evidences). Latent RFF: ml_frozen returns float32."""
+    on the weights, a softmax of the evidences). Latent RFF: ml_frozen returns float32. The split of a plain head:
+    split_moments puts the block's mean jitter on the noise (module docstring)."""
     if k.startswith("views"):
         return 1e-6
+    if k in ("epi2", "alea2"):
+        return max(1e-6, 3 * jit)
     if lat_rff or (latent and k == "w"):
         return 1e-4
     return 1e-5 if k == "wp" or latent else 1e-6
@@ -218,7 +238,7 @@ def copula_check(size: str, latent: bool, run: str, xc, yc, ys, xq, weights: str
     from epicl import KumoEpiRegressor
     rel = lambda u, v: float(np.max(np.abs(np.asarray(u) - np.asarray(v))) / max(np.max(np.abs(np.asarray(v))), 1e-12))
     r = KumoEpiRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, weights=weights, device="cpu",
-                         shared_trunk=False).fit(xc, yc)                # the research runs Kumo-Tabular whole
+                         shared_trunk=False, jitter=jit).fit(xc, yc)    # the research runs Kumo-Tabular whole
     o = r._law(xq, joint=True)
     p = o["parts"][0]
     P = dict(q=p["F"].q.numpy(), mean=o["mean"].numpy(), epi2=o["epi2"].numpy(), alea2=o["alea2"].numpy())
@@ -235,7 +255,7 @@ def copula_check(size: str, latent: bool, run: str, xc, yc, ys, xq, weights: str
     if M == 1 and not latent:                                       # kumo_copula.KumoCopula + copula_split, exact
         from plot_run import load_run
         from tabiclv2.model.kumo_copula import KumoCopula
-        set_jitter(jit)
+        set_jitter(jit, len(xq))
         cwd = os.getcwd()
         os.chdir(RESEARCH)
         try:
@@ -277,7 +297,7 @@ def copula_check(size: str, latent: bool, run: str, xc, yc, ys, xq, weights: str
         dgp.GP_DTYPE = gp_dtype
         R["cdof"] = np.array([head_dof(head, len(xc))])
         P["corr"], P["cdof"] = (v[0] for v in r.predict_copula(xq))
-        tol |= dict(corr=1e-6, cdof=1e-8)
+        tol |= dict(corr=max(1e-6, 3 * jit), cdof=1e-8)             # head_corr: the block's mean jitter
     else:                                                           # coverage.py members_copula on the same views
         import coverage as cv
         R["q"] = Kumo(size, M, "cpu", fp16=False, reseed=True)(xc, ys, xq)
@@ -344,7 +364,7 @@ def tfm_check(size: str, run: str, xc, yc, ys, xq, weights: str, jit: float, yt)
     R = dict(logpdf=lp.numpy(), cdf=u.numpy(), logc=np.array(logc), mean=q.double().mean(1).numpy())
     mu, sd = yc.mean(), yc.std()
     r = EpiCopulaRegressor(marginals=lambda X, a: q.double().numpy() * sd + mu, fit_marginals=False, size=size,
-                           n_estimators=1, weights=weights, device="cpu").fit(xc, yc)
+                           n_estimators=1, weights=weights, device="cpu", jitter=jit).fit(xc, yc)
     o = r._law(xq, joint=True)
     f = o["parts"][0]["F"]
     yt_t = torch.as_tensor(yt)[:, None]
@@ -362,8 +382,84 @@ def tfm_check(size: str, run: str, xc, yc, ys, xq, weights: str, jit: float, yt)
     return ok
 
 
+def amortised_check(size: str, run: str, xc, yc, ys, xq, weights: str, M: int, yt) -> bool:
+    import importlib.util
+    import ml_frozen as mf
+    import tabiclv2.model.tabicl_deepgp as dgp
+    from epi_eval.label_kumo import Kumo
+    from epicl import KumoEpiRegressor, copula as cp
+    from tabiclv2.model.kumo_copula import KumoCopulaGP
+    from tabiclv2.model.kumo_deepgp import kumo_members
+    rel = lambda u, v: float(np.max(np.abs(np.asarray(u) - np.asarray(v))) / max(np.max(np.abs(np.asarray(v))), 1e-12))
+    r = KumoEpiRegressor(size=size, amortised=True, n_estimators=M, weights=weights, device="cpu").fit(xc, yc)
+    o = r._law(xq, joint=True)
+    p, v, yt_t = o["parts"][0], r.views_, torch.as_tensor(yt)[:, None]
+    bins = r._net().config["warp_bins"]
+    P = dict(q=p["F"].q.numpy(), mean=o["mean"].numpy(), epi2=o["epi2"].numpy(), alea2=o["alea2"].numpy(),
+             x=np.stack([np.concatenate([a, b]) for a, b in zip(v.xc, v.transform(xq))]), y=np.stack(v.yc),
+             cat=np.stack(v.cat).astype(float), sign=np.array(v.sign), scale=np.array([v.m, v.sd]))
+    P["corr"], P["dof"] = r.predict_copula(xq)
+    lp = p["F"].logpdf(yt_t)[:, 0]
+    P["logc"] = np.array(float(cp.joint_logpdf(p["views"], p["F"], torch.as_tensor(yt), bins) - lp.sum()))
+    P["logc_trained"] = P["logc"]
+
+    cwd = os.getcwd()
+    os.chdir(RESEARCH)
+    try:
+        ck = torch.load(f"outputs/exp/{run}/seed-42/ckpts/best.ckpt", map_location="cpu", weights_only=False)
+        c = ck["config"]
+        head = KumoCopulaGP(c["size"], c["unfreeze"], copula=c["copula_type"], cop_jit=c["cop_jit"], cond=c["cond"],
+                            kumo_inputs=c["kumo_inputs"])
+        head.load_state_dict(ck["state_dict"])
+        head.eval()
+        kumo = Kumo(size, M, "cpu", fp16=False, reseed=True)
+    finally:
+        os.chdir(cwd)
+    ys32 = ys.astype(np.float32)
+    mem, m0, sd0 = kumo_members(xc, ys32, xq, M)
+    R = dict(q=np.sort(kumo(xc, ys32, xq), axis=1), x=np.stack([a[0][0].numpy() for a in mem]),
+             y=np.stack([a[1][0].numpy() for a in mem]), cat=np.stack([a[2][0].numpy() for a in mem]).astype(float),
+             sign=np.array([a[3] for a in mem]), scale=np.array([m0, sd0]))
+    x = torch.as_tensor(np.concatenate([xc, xq]), dtype=torch.float32)[None]
+    gp_dtype, es, dofs = dgp.GP_DTYPE, mf.ES_S[0], []
+    mf.ES_S[0] = 0                                                  # no energy score: the copula term alone
+    with torch.no_grad():
+        Rs = mf.head_corr(head, x, torch.as_tensor(ys32)[None], M if M > 1 else 0, dofs)     # R + cop_jit I, no other jitter
+    dof = mf.member_dof(dofs)
+    u = p["F"].cdf(yt_t)[:, 0].clamp(1e-12, 1 - 1e-12)
+    R["logc_trained"] = np.array(mf.copula_part(Rs, u, None, dof)[0])
+    R["logc"] = np.array(mf.copula_part([a / (1 + c["cop_jit"]) for a in Rs], u, None, dof)[0])
+    R["corr"], R["dof"] = np.stack([(a / (1 + c["cop_jit"])).numpy() for a in Rs]), torch.cat(dofs).numpy()
+    # x: NaN-free here; logc_trained: R + cop_jit I as the loss used it, not rescaled to a correlation
+    tol = dict(x=1e-12, y=1e-12, cat=1e-12, sign=1e-12, scale=1e-6, q=1e-4, corr=1e-6, dof=1e-6, logc=1e-6, logc_trained=1e-3)
+    if M == 1:                                                      # the t copula's split, exact
+        spec = importlib.util.spec_from_file_location("br_run", RESEARCH / "nature/new_bayes_risk/run.py")
+        br = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(br)
+        with torch.no_grad():
+            out = head(*mem[0][:3]).double()
+        _, cov, sigma = dgp._dense_cov(dgp.strip_warp(out, head.gp_rank_out, head.gp_kernel, head.amp_dim, head.warp),
+                                       head.gp_rank_out, head.gp_kernel, head.amp_dim)
+        k = (cov[0].diagonal() - sigma[0].pow(2)).numpy()
+        s2 = sigma[0].pow(2).numpy()
+        s2 = s2 + c["cop_jit"] * (k + s2)
+        sp = br.copula_split(P["q"], k / (k + s2), float(dof[0]))
+        R |= dict(mean=sp["mean"], epi2=sp["epi2"], alea2=sp["alea2"])
+        tol |= dict(mean=1e-6, epi2=1e-6, alea2=1e-6)
+    dgp.GP_DTYPE, mf.ES_S[0] = gp_dtype, es
+    ok = True
+    for k_, t in tol.items():
+        dk = rel(P[k_], R[k_])
+        ok &= dk < t
+        print(f"  {k_:12s} max relative difference {dk:.2e}  (tolerance {t:g})")
+    rho = P["epi2"] / (P["epi2"] + P["alea2"])
+    print(f"  rho range {rho.min():.3f} .. {rho.max():.3f}, dof {P['dof'].min():.1f} .. {P['dof'].max():.1f}, "
+          f"copula term {float(P['logc']) / len(yt):+.4f} nats per row")
+    return ok
+
+
 def main() -> None:
-    from epicl.weights import MODELS
+    from epicl.weights import AMORTISED, MODELS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", required=True)
     p.add_argument("--models", nargs="*", default=list(MODELS.values()))
@@ -374,7 +470,10 @@ def main() -> None:
     p.add_argument("--estimators", type=int, default=1, help="the ensemble (n_estimators), with --rff unset")
     p.add_argument("--copula", action="store_true", help="KumoEpiRegressor against the research copula")
     p.add_argument("--tfm", action="store_true", help="EpiCopulaRegressor on TabICLv2's marginals against TabICLv2-Epi")
+    p.add_argument("--amortised", action="store_true", help="KumoEpiRegressor(amortised=True) against its trained copula")
+    p.add_argument("--jitter", type=float, default=None, help="both sides at this jitter; default: each model's training jitter")
     a = p.parse_args()
+    assert a.n != a.t, "set_jitter tells the block of targets from the context by its size"
     import json
     from sklearn.datasets import make_friedman1
     X, y = make_friedman1(a.n + a.t, n_features=6, noise=1.0, random_state=0)
@@ -382,10 +481,16 @@ def main() -> None:
     ys = (y[:a.n] - y[:a.n].mean()) / y[:a.n].std()          # the package standardises the same way (ddof 0)
     yt = (y[a.n:] - y[:a.n].mean()) / y[:a.n].std()          # the targets, on the same scale
     ok = True
-    for (size, latent), name in MODELS.items():
+    for size, name in AMORTISED.items() if a.amortised else ():
+        cfg = json.loads((Path(a.weights) / name / "config.json").read_text())
+        print(f"== Kumo{size[0].upper()}-Epi amortised ({a.estimators}) ({cfg['source']['run']}, copula jitter {cfg['cop_jit']:g})")
+        ok &= amortised_check(size, cfg["source"]["run"], xc, y[:a.n], ys, xq, a.weights, a.estimators, yt)
+    for (size, latent), name in () if a.amortised else MODELS.items():
         if name not in a.models:
             continue
         cfg = json.loads((Path(a.weights) / name / "config.json").read_text())
+        if a.jitter is not None:
+            cfg["train_jitter"] = a.jitter
         if a.tfm:
             if not latent:
                 print(f"== TabICLv2-Epi (8), copula of {name} ({cfg['source']['run']}, jitter {cfg['train_jitter']:g})")
@@ -396,7 +501,7 @@ def main() -> None:
             ok &= copula_check(size, latent, cfg["source"]["run"], xc, y[:a.n], ys, xq, a.weights, cfg["train_jitter"],
                                a.estimators, a.draws, yt)
             continue
-        P = package(size, latent, xc, y[:a.n], xq, a.weights, a.draws, a.rff, a.estimators, yt)
+        P = package(size, latent, xc, y[:a.n], xq, a.weights, a.draws, a.rff, a.estimators, yt, cfg["train_jitter"])
         if a.estimators > 1:
             assert not a.rff, "--estimators with the exact kernel only"
             R = members(cfg["source"]["run"], xc, ys, xq, cfg["train_jitter"], a.draws, a.estimators)
@@ -418,7 +523,7 @@ def main() -> None:
         keys += ("joint",) if "joint" in R and not a.rff else ()                  # tp_nll: the exact kernel
         for k in keys + (("mean", "epi2", "alea2") if not latent else ()):
             dk = rel(P[k], R[k])
-            ok &= dk < tol_of(k, latent, bool(lat_rff))
+            ok &= dk < tol_of(k, latent, bool(lat_rff), cfg["train_jitter"])
             print(f"  {k:9s} max relative difference {dk:.2e}")
         if latent:
             tot = P["epi2"] + P["alea2"]

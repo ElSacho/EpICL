@@ -2,6 +2,7 @@
 
     kumo-small.safetensors, kumo-large.safetensors   Kumo-Tabular's regressors (S, L) as released by NVIDIA, unchanged
     <model>/config.json, <model>/model.safetensors   each EpICL model's retrained tail and settings, <model> in MODELS
+                                                     or AMORTISED
 """
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ import os
 from pathlib import Path
 
 REPO_ID = "PotoSacho/epicl"    # the Hub repository of the weights
-REVISION = "v1.0.0"
+REVISION = "v1.1.0"
 MODELS = {("large", False): "epicl-large", ("small", False): "epicl-small",
           ("large", True): "epicl-lat-large", ("small", True): "epicl-lat-small"}
+AMORTISED = {"large": "epicl-amort-large", "small": "epicl-amort-small"}      # the amortised copulas of KumoEpiRegressor
 
 
 def resolve(name: str, size: str, weights: str | None = None) -> Path:

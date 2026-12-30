@@ -1,8 +1,8 @@
 """The algebra of the EpICL head: the kvv kernel, the per-point spline warp, the exact Student-t process posterior given
 the context. Written out for the one configuration the released models use (kvv kernel, amplitude dimension 1,
 point-wise spline warp, conditioned Student-t process); it follows the research code (tabicl_deepgp.gp_condition /
-tp_condition / condition_blocks, warp.py, warp_hyper_infer.draws) step by step, float32 round trips included, so its
-numbers match."""
+tp_condition / condition_blocks, warp.py, warp_hyper_infer.draws) step by step, so its numbers match, but for the
+jitter of the targets: each row's own here, so that a row's law does not depend on the rows predicted with it."""
 from __future__ import annotations
 
 import math
@@ -134,12 +134,16 @@ def rff(phi: Tensor, v: Tensor, dim: int) -> Tensor:
     return v.unsqueeze(-1) * (math.sqrt(2.0 / dim) * torch.cos(phi @ w.T + b))
 
 
-def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None) -> dict:
+def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None,
+              joint: bool = False) -> dict:
     """A plain head's Student-t process posterior in its warped space z at the T targets (TabICL_DeepGP._post):
-    mean mu (T,), function features phi (T, R) with K_f = phi phi^T, noise variance s2 (T,), the targets' warp
-    parameters wp (T, W), float64. out (1, T + n, channels): the head at the targets, then at the n context inputs
-    (float32); y (1, n): the context labels; nu: the prior's degrees of freedom. rff_dim: the kernel through that many
-    random Fourier features (gp_condition's low-rank path, R = rff_dim, O(n D^2)); None: exact (R = T, O(n^3))."""
+    mean mu (T,), function variance var (T,), noise variance s2 (T,), the targets' warp parameters wp (T, W), float64;
+    joint: also the function covariance cov (T, T), whose diagonal is var. out (1, T + n, channels): the head at the
+    targets, then at the n context inputs (float32); y (1, n): the context labels; nu: the prior's degrees of freedom.
+    Each target's numbers depend on the context and on that target alone: the jitter of the function covariance is jit
+    times the target's own variance (at least 1), where the research code factorises the block of targets with jit
+    times its mean variance. rff_dim: the kernel through that many random Fourier features (gp_condition's low-rank
+    path, O(n D^2)); None: exact (O(n^3))."""
     hw, ww = widths(rank, n_bins)
     n = y.shape[1]
     o_t, o_c = out[:, :-n, :hw].to(GP_DTYPE), out[:, -n:, :hw].to(GP_DTYPE)
@@ -147,7 +151,7 @@ def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: f
     m_t, _, phi_t, v_t = kvv(o_t, rank)
     m_c, s_c, phi_c, v_c = kvv(o_c, rank)
     resid = (z - m_c).unsqueeze(-1)
-    t = o_t.shape[1]
+    t, cov = o_t.shape[1], None
 
     if rff_dim:
         # K = A A^T with A = v zeta(phi) (n or T, D): the inversion lemma, M = I + A_c^T S_c^-1 A_c = L L^T, and the
@@ -157,40 +161,41 @@ def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: f
         a_d = a_c * d_inv.unsqueeze(-1)
         lm = chol(torch.eye(rff_dim, dtype=GP_DTYPE, device=out.device) + a_c.transpose(1, 2) @ a_d, jit)
         rhs = a_d.transpose(1, 2) @ resid
-        k_inv_r = d_inv.unsqueeze(-1) * resid - a_d @ torch.cholesky_solve(rhs, lm)
-        mu = m_t + (a_t @ (a_c.transpose(1, 2) @ k_inv_r)).squeeze(-1)
+        sol = torch.cholesky_solve(rhs, lm)
+        mu = m_t + (a_t @ (a_c.transpose(1, 2) @ (d_inv.unsqueeze(-1) * resid - a_d @ sol))).squeeze(-1)
         feat = torch.linalg.solve_triangular(lm, a_t.transpose(1, 2), upper=False).transpose(1, 2)
-        r_out = rff_dim
-        # tp_condition's beta by the inversion lemma (its own factorisation of the same M)
-        lm2 = chol(torch.eye(rff_dim, dtype=GP_DTYPE, device=out.device) + a_c.transpose(1, 2) @ a_d, jit)
-        beta = (resid.pow(2).squeeze(-1) * d_inv).sum(1) - (rhs * torch.cholesky_solve(rhs, lm2)).sum((1, 2))
+        var = feat.pow(2).sum(-1)
+        if joint:
+            cov = feat @ feat.transpose(1, 2)
+        beta = (resid.pow(2).squeeze(-1) * d_inv).sum(1) - (rhs * sol).sum((1, 2))      # tp_condition's beta
     else:
-        # the exact GP posterior (gp_condition): mean and covariance of f at the targets
+        # the exact GP posterior (gp_condition): one Cholesky of the context block, then each target on its own
         k = kernel(torch.cat([phi_t, phi_c], 1), torch.cat([v_t, v_c], 1))
         k_tt, k_tc, k_cc = k[:, :t, :t], k[:, :t, t:], k[:, t:, t:]
         lc = chol(k_cc + torch.diag_embed(s_c.pow(2)), jit)
-        mu = m_t + (k_tc @ torch.cholesky_solve(resid, lc)).squeeze(-1)
-        cov = k_tt - k_tc @ torch.cholesky_solve(k_tc.transpose(1, 2), lc)
-        cov = 0.5 * (cov + cov.transpose(1, 2))
-        scale = cov.diagonal(dim1=-2, dim2=-1).mean(-1).clamp_min(1.0).view(-1, 1, 1)
-        feat = chol(cov + 1e-8 * scale * torch.eye(t, dtype=cov.dtype, device=cov.device), jit)
-        r_out = t
-        # tp_condition's beta, the chi^2 of the context residuals under the prior
-        beta = (resid * torch.cholesky_solve(resid, chol(kernel(phi_c, v_c) + torch.diag_embed(s_c.pow(2)), jit))).sum((1, 2))
-    post = torch.cat([mu.unsqueeze(-1), o_t[..., 1:2], feat * math.sqrt(r_out)], -1).float()
+        alpha = torch.cholesky_solve(resid, lc)
+        mu = m_t + (k_tc @ alpha).squeeze(-1)
+        w = torch.linalg.solve_triangular(lc, k_tc.transpose(1, 2), upper=False)     # the covariance is K_tt - w^T w
+        var = (v_t.pow(2) - w.pow(2).sum(1)).clamp_min(0)
+        var = var + (jit + 1e-8) * var.clamp_min(1.0)
+        if joint:
+            cov = k_tt - w.transpose(1, 2) @ w
+            cov = 0.5 * (cov + cov.transpose(1, 2))
+            cov.diagonal(dim1=-2, dim2=-1).copy_(var)
+        beta = (resid * alpha).sum((1, 2))             # tp_condition's beta, the chi^2 of the context residuals
 
     # the Student-t process (tp_condition): every variance times f = (nu + beta - 2) / (nu + n - 2)
     nu = torch.as_tensor(nu, dtype=GP_DTYPE, device=out.device)
     f = ((nu + beta - 2) / (nu + n - 2)).clamp_min(1e-3)
-    o = post.to(GP_DTYPE)
-    sigma = ((MIN_SIGMA + F.softplus(o[..., 1])) * f.sqrt().unsqueeze(-1)).clamp_min(MIN_SIGMA + 1e-6)
+    sigma = ((MIN_SIGMA + F.softplus(o_t[..., 1])) * f.sqrt().unsqueeze(-1)).clamp_min(MIN_SIGMA + 1e-6)
     raw = sigma - MIN_SIGMA
-    o = torch.cat([o[..., :1], (raw + torch.log(-torch.expm1(-raw))).unsqueeze(-1), o[..., 2:] * f.sqrt().view(-1, 1, 1)], -1)
-
-    # read back as the research code does: float32 channels, noise through its softplus, features at rank R
-    o = o.float().double()
-    return dict(mu=o[0, :, 0], phi=o[0, :, 2:] / math.sqrt(r_out), s2=(MIN_SIGMA + F.softplus(o[0, :, 1])).pow(2),
-                wp=out[0, :t, hw:hw + ww].double())
+    # the mean and the noise read back as the research code does: float32 channels, the noise through its softplus
+    raw = (raw + torch.log(-torch.expm1(-raw))).float().double()
+    d = dict(mu=mu[0].float().double(), var=f * var[0], s2=(MIN_SIGMA + F.softplus(raw[0])).pow(2),
+             wp=out[0, :t, hw:hw + ww].double())
+    if joint:
+        d["cov"] = f * cov[0]
+    return d
 
 
 def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None) -> dict:

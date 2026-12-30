@@ -3,6 +3,7 @@
     EPICL_WEIGHTS=/path/to/release_folder pytest tests/
 """
 import os
+import pickle
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from epicl import EpICLRegressor
 
 WEIGHTS = os.environ.get("EPICL_WEIGHTS")
 pytestmark = pytest.mark.skipif(not WEIGHTS, reason="set EPICL_WEIGHTS to a local weight folder")
+RTOL_BLOCK = 1e-4      # the rows predicted together move a row's law by the network's float32 rounding: a few 1e-6
 
 
 @pytest.fixture(scope="module")
@@ -42,11 +44,22 @@ def test_marginals(model, data):
 
 
 def test_batching_does_not_change_marginals(model, data):
+    xc, yc, xq, _ = data
+    small = clone(model).set_params(query_batch_size=16).fit(xc, yc)
+    # a row's law depends on the training rows and on that row alone: only the network's float32 rounding moves
+    assert np.allclose(small.predict_epistemic(xq), model.predict_epistemic(xq), rtol=RTOL_BLOCK)
+    assert np.allclose(small.predict(xq), model.predict(xq), rtol=0, atol=RTOL_BLOCK * yc.std())
+    alone = np.concatenate([model.predict(xq[i:i + 1]) for i in range(5)])           # each row predicted alone
+    assert np.allclose(alone, model.predict(xq)[:5], rtol=0, atol=RTOL_BLOCK * yc.std())
+
+
+def test_pickle(model, data):
     xq = data[2]
-    small = clone(model).set_params(query_batch_size=16).fit(model.X_, model.y_ * model.y_scale_ + model.y_mean_)
-    # the training jitter scales with the mean variance of the query block: the law moves at about the jitter's level
-    assert np.allclose(small.predict_epistemic(xq), model.predict_epistemic(xq), rtol=1e-3)
-    assert np.allclose(small.predict(xq), model.predict(xq), rtol=1e-4)
+    mean = model.predict(xq)
+    again = pickle.loads(pickle.dumps(model))
+    assert model._cache is not None and again._cache is None                # the last call's laws stay out of it
+    assert model.X_ is None and all(x.dtype == np.float32 for x in model.views_.xc)
+    assert np.allclose(again.predict(xq), mean, rtol=1e-12, atol=0)
 
 
 def test_sample_joint(model, data):
@@ -353,6 +366,7 @@ def test_shared_trunk(size, latent, M, data):
     m = KumoEpiRegressor(**kw).fit(xc, yc)
     c = KumoEpiRegressor(kv_cache=True, **kw).fit(xc, yc)
     assert m.fit_["shared"] and not ref.fit_["shared"]
+    assert m.X_ is None and ref.X_.dtype == np.float32      # the table itself: kept for Kumo-Tabular run whole only
     q = m.predict_quantiles(xq, (0.1, 0.5, 0.9))
     assert np.isfinite(q).all() and (np.diff(q, axis=1) > 0).all()
     assert np.allclose(m.predict_epistemic(xq) ** 2 + m.predict_aleatoric(xq) ** 2, m.predict_std(xq) ** 2)
@@ -370,3 +384,44 @@ def test_shared_trunk(size, latent, M, data):
         whole = net.net(x=xs, y=(y - y.mean()) / y.std(unbiased=False), categorical_mask=torch.zeros(1, 5, dtype=torch.bool))[0]
         part = net.quantiles(net.features(x, y), n)
     assert torch.allclose(whole, part, atol=1e-4)
+
+
+@pytest.mark.parametrize("size,M", [("small", 1), ("small", 3), ("large", 2)])
+def test_amortised(size, M, data):
+    """KumoEpiRegressor(amortised=True): the marginals are Kumo-Tabular's own (its fit and predict, same estimators), the
+    law and the split are valid, the same with kv_cache, with one t copula per estimator; missing cells pass."""
+    from scipy.stats import multivariate_t, t as student
+    from epicl import KumoEpiRegressor
+    xc, yc, xq, _ = data
+    kw = dict(size=size, amortised=True, n_estimators=M, weights=WEIGHTS, device="cpu")
+    m = KumoEpiRegressor(**kw).fit(xc, yc)
+    c = KumoEpiRegressor(kv_cache=True, **kw).fit(xc, yc)
+    assert m.fit_["amortised"] and m.fit_["shared"] and m.views_.n == M and len(c.contexts_) == M
+    kumo = m._net().marginals(xc, m.y_, xq, M, 0) * m.y_scale_ + m.y_mean_       # Kumo-Tabular whole, the same seed
+    assert np.allclose(m.predict_quantiles(xq, np.arange(1, 1000) / 1000), kumo, rtol=0, atol=2e-4 * yc.std())
+    sd, e, a = m.predict_std(xq), m.predict_epistemic(xq), m.predict_aleatoric(xq)
+    assert np.allclose(e ** 2 + a ** 2, sd ** 2) and (e > 0).all() and (a > 0).all()
+    for f in ("predict", "predict_std", "predict_epistemic"):
+        assert np.allclose(getattr(c, f)(xq), getattr(m, f)(xq), rtol=1e-4, atol=0), f
+    # the marginals do not depend on the block of test rows; the copula's degrees of freedom do, slightly
+    b = clone(m).set_params(query_batch_size=16).fit(xc, yc)
+    assert np.allclose(b.predict(xq), m.predict(xq), rtol=1e-5) and np.allclose(b.predict_epistemic(xq), e, rtol=0.2)
+    xs = xq[:30]
+    R, dof = m.predict_copula(xs)
+    assert R.shape == (M, 30, 30) and dof.shape == (M,) and (dof > 3).all()
+    assert np.allclose(R.diagonal(axis1=1, axis2=2), 1) and min(np.linalg.eigvalsh(r).min() for r in R) > 0
+    yq = m.predict(xs) + sd[:30] * np.linspace(-1, 1, 30)
+    s = [student.ppf(m.predict_cdf(xs, yq), d) for d in dof]                      # the mixture of the estimators' t copulas
+    logc = [multivariate_t(np.zeros(30), r, df=d).logpdf(v) - student.logpdf(v, d).sum() for r, d, v in zip(R, dof, s)]
+    assert np.isclose(m.joint_logpdf(xs, yq), m.predict_logpdf(xs, yq).sum() + np.logaddexp.reduce(logc) - np.log(M),
+                      rtol=0, atol=1e-4)
+    d = m.sample_joint(xs, n_samples=4000, random_state=0)
+    assert np.allclose(d.std(0), sd[:30], rtol=0.1)
+    f = m.sample_joint(xs, n_samples=4000, noise=False, random_state=0)
+    assert np.allclose(f.std(0), e[:30], rtol=0.15)
+    xm = xq.copy()
+    xm[np.random.default_rng(0).random(xq.shape) < 0.1] = np.nan
+    assert np.isfinite(m.predict(xm)).all() and np.isfinite(m.predict_epistemic(xm)).all()
+    for bad in (dict(latent=True), dict(rff=64)):                                 # nothing to condition, no latent model
+        with pytest.raises(AssertionError):
+            KumoEpiRegressor(**kw, **bad).fit(xc, yc)

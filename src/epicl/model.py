@@ -1,6 +1,7 @@
 """The EpICL network: Kumo-Tabular's regressor trunk (S or L) as released, frozen, and the EpICL tail, a retrained copy of
 its last two ICL layers, norm and head that outputs the deep-GP channels. The latent models add zproj, the map of a
-latent z ~ N(0, I) onto the input of the tail: one head pass per draw z_k."""
+latent z ~ N(0, I) onto the input of the tail: one head pass per draw z_k. AmortisedNet: the amortised copula on
+Kumo-Tabular's own marginals, whose tail gives the law of the ranks at the queries without conditioning."""
 from __future__ import annotations
 
 import copy
@@ -59,7 +60,7 @@ class EpICLNet(nn.Module):
         lat = config.get("latent")
         self.kumo = KumoTabular(task="regression", size=config["size"], pretrained=False, device="meta")
         self.net = next(iter(self.kumo.models.values()))           # Kumo whole: its marginals use every layer
-        self.tail = _Tail(self.net.icl_block, config["unfreeze"], sum(gp.widths(config["gp_rank"], config["warp_bins"])),
+        self.tail = _Tail(self.net.icl_block, config["unfreeze"], self._width(config),
                           lat and tuple(tail["zproj.weight"].shape))
         self.net.load_state_dict(trunk, assign=True)
         self.tail.load_state_dict(tail, assign=True)
@@ -69,6 +70,11 @@ class EpICLNet(nn.Module):
         self.kv = self.net.icl_block.kv_heads if config["kv_fix"] else None      # Kumo's grouped KV heads, as trained
         self.requires_grad_(False)                                                 # inference only: no autograd graph
         self.to(self.device).eval()
+
+    @staticmethod
+    def _width(config: dict) -> int:
+        """The head channels per row."""
+        return sum(gp.widths(config["gp_rank"], config["warp_bins"]))
 
     @torch.no_grad()
     def features(self, x: Tensor, y: Tensor, ctx: dict | None = None) -> Tensor:
@@ -167,7 +173,8 @@ class EpICLNet(nn.Module):
         a plain head), each a Student-t process in its own warped space z, float64 on the CPU:
             w (K,), nu (K,) posterior degrees of freedom, mu (K, T), var_f (K, T) function and noise (K, T) variances,
             wp (K, T, W) the warp of each target; joint: cov (K, T, T) the function covariance.
-        jit: the training jitter, on every Cholesky and on the targets' noise (the loss's jitter of the target block).
+        jit: the training jitter, on the context's Cholesky and on each target's variances, as that share of the
+        target's own variance (at least 1): a row's law depends on the context and on that row alone.
         n_draws: the latent draws z_k (a latent head only), from a generator seeded with seed (0 in the paper), as
         warp_hyper_infer. rff_dim: the kernel through that many random Fourier features (conditioning linear in n);
         None: exact. ctx: the context recorded by context() (kv_cache), whose trunk then runs on the queries only.
@@ -178,11 +185,11 @@ class EpICLNet(nn.Module):
         g = self.features(x, y, ctx)
         if not c.get("latent"):
             nu = c["nu_min"] + F.softplus(self.tail.gp_nu_raw)
-            p = gp.posterior(self.head(g, n), y, nu, c["gp_rank"], c["warp_bins"], jit, rff_dim)
+            p = gp.posterior(self.head(g, n), y, nu, c["gp_rank"], c["warp_bins"], jit, rff_dim, joint)
             d = dict(w=torch.ones(1), nu=torch.tensor([float(nu.double()) + n]), mu=p["mu"][None],
-                     var_f=p["phi"].pow(2).sum(-1)[None], noise=p["s2"][None], wp=p["wp"][None])
+                     var_f=p["var"][None], noise=p["s2"][None], wp=p["wp"][None])
             if joint:
-                d["cov"] = (p["phi"] @ p["phi"].T)[None]
+                d["cov"] = p["cov"][None]
         else:
             lat = c["latent"]
             z = torch.randn(1, n_draws, lat["z_dim"], generator=torch.Generator().manual_seed(seed)).to(self.device)
@@ -201,8 +208,8 @@ class EpICLNet(nn.Module):
                 d["cov"] = p["cov_f"]
         if kumo:                                                             # back from the trunk's labels to yc's
             d["q"] = self.quantiles(g, n, ctx) * y.std(unbiased=False).clamp_min(1e-3) + y.mean()
-        if jit:                                                              # the loss's jitter of the target block
-            d["noise"] = d["noise"] + jit * (d["var_f"] + d["noise"]).mean(-1, keepdim=True).clamp_min(1.0)
+        if jit:                                                    # the loss's jitter of the targets, row by row
+            d["noise"] = d["noise"] + jit * (d["var_f"] + d["noise"]).clamp_min(1.0)
         return {k: v.detach().double().cpu() for k, v in d.items()}
 
     @torch.no_grad()
@@ -218,3 +225,67 @@ class EpICLNet(nn.Module):
         q = [self.kumo.predict(table(xq[i:i + batch], cols)).numerical.float().cpu().numpy() for i in range(0, len(xq), batch)]
         self.kumo.clear()
         return np.sort(np.concatenate(q), axis=1)
+
+
+class AmortisedNet(EpICLNet):
+    """The amortised copula on Kumo-Tabular's frozen marginals. The trunk reads a member of Kumo-Tabular's recipe exactly
+    as Kumo-Tabular does: no other preprocessing, no copies of the context. Kumo's own last layers and quantile head
+    give that member's marginals, so they are Kumo-Tabular's at one estimator. The tail, a copy of those layers with a
+    kvv head trained on the copula's likelihood alone, gives the law of the ranks at the queries directly: the
+    function covariance v v' exp(-|phi - phi'|^2 / 2), the noise sigma^2 and the degrees of freedom of the t copula,
+    one per block of queries. Nothing is conditioned on the context afterwards: no covariance of it is factorised."""
+
+    @staticmethod
+    def _width(config: dict) -> int:
+        return 4 + config["gp_rank"]                                # mean, noise, amplitude, the features, the dof's
+
+    def _f32(self, a: np.ndarray) -> Tensor:
+        return torch.as_tensor(a, dtype=torch.float32, device=self.device)[None]
+
+    @torch.no_grad()
+    def context(self, xc: np.ndarray, yc: np.ndarray, cat: np.ndarray) -> dict:
+        """The context's share of the network, recorded once (kv_cache): Kumo's row-embedding cache and the key / value
+        projections of every frozen layer, of the tail's and of Kumo's own last layers."""
+        from ._sdm.cache import Cache
+        x, y = self._f32(xc), self._f32(yc)
+        ctx = dict(cache=Cache(), mask=torch.as_tensor(cat, dtype=torch.bool, device=self.device)[None])
+        h = self.net.row_project(self.net.row_embedding(x, y, ctx["mask"], cache=ctx["cache"]))
+        ctx["cache"].freeze()
+        g, ctx["kv"] = self._record(self.frozen, h + self.net.icl_block.y_lin(y.unsqueeze(-1)).to(h.dtype))
+        ctx["tail_kv"], ctx["own_kv"] = self._record(list(self.tail.layers), g)[1], self._record(self.own, g)[1]
+        return ctx
+
+    @torch.no_grad()
+    def law(self, xc: np.ndarray, yc: np.ndarray, xq: np.ndarray, cat: np.ndarray, jit: float, joint: bool,
+            ctx: dict | None = None) -> dict:
+        """The law of the ranks at the queries xq for one member (xc, yc, cat) of Kumo-Tabular's recipe, in the format
+        of EpICLNet.law (one draw, no warp, mean 0): nu (1,) the copula's degrees of freedom, var_f and noise (1, T)
+        the function's and the noise's variances; joint: cov (1, T, T) the function covariance. And q (T, 999):
+        Kumo-Tabular's quantiles for this member, in its target yc. jit: the training jitter, on each row's noise;
+        the copula's own (R + cop_jit I in its training loss) is added as that share of each row's variance."""
+        c, icl, t, n = self.config, self.net.icl_block, self.tail, len(yc)
+        if ctx is None:
+            x, y = self._f32(np.concatenate([xc, xq])), self._f32(yc)
+            g = self.net.row_project(self.net.row_embedding(x, y, torch.as_tensor(cat, dtype=torch.bool, device=self.device)[None]))
+            g[:, :n] += icl.y_lin(y.unsqueeze(-1)).to(g.dtype)
+            for layer in self.frozen:
+                g = icl_layer(layer, g, n, self.kv)
+            out, h = self.head(g, n), g
+            for layer in self.own[:-1]:
+                h = icl_layer(layer, h, n, self.kv)
+            h = icl_layer(self.own[-1], h, n, self.kv, last=True)
+        else:
+            x = self._f32(xq)
+            g = self._replay(self.frozen, ctx["kv"], self.net.row_project(
+                self.net.row_embedding(x, x.new_zeros(1, 0), ctx["mask"], cache=ctx["cache"])))
+            out = t.head(t.norm(self._replay(list(t.layers), ctx["tail_kv"], g))).float()
+            h = self._replay(self.own, ctx["own_kv"], g)
+        nu = c["nu_min"] + F.softplus(t.gp_nu_raw + out[..., -1].mean(1))           # one per block of queries
+        _, sigma, phi, v = gp.kvv(out[0, :, :-1].double(), c["gp_rank"])
+        d = dict(w=torch.ones(1), nu=nu, mu=torch.zeros(1, len(xq)), var_f=v.pow(2)[None], noise=sigma.pow(2)[None],
+                 wp=torch.zeros(1, len(xq), 3 * c["warp_bins"] - 1), q=icl.head(icl.norm(h))[0].float())
+        if joint:
+            d["cov"] = gp.kernel(phi, v)[None]
+        d["noise"] = d["noise"] + jit * (d["var_f"] + d["noise"]).clamp_min(1.0)
+        d["noise"] = d["noise"] + c["cop_jit"] * (d["var_f"] + d["noise"])
+        return {k: v.detach().double().cpu() for k, v in d.items()}

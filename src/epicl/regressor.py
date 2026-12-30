@@ -13,9 +13,9 @@ from sklearn.utils.validation import check_array, check_is_fitted, column_or_1d
 
 from . import copula, gp, law
 from .encode import TableEncoder
-from .model import EpICLNet
+from .model import AmortisedNet, EpICLNet
 from .views import Views
-from .weights import MODELS, load, resolve
+from .weights import AMORTISED, MODELS, load, resolve
 
 _NETS: dict = {}
 N_ESTIMATORS = {"large": 16, "small": 8}                         # the default ensemble of each size
@@ -38,12 +38,12 @@ def _threads(n: int | None):
         torch.set_num_threads(old)
 
 
-def _net(size: str, latent: bool, weights: str | None, device: str) -> EpICLNet:
+def _net(size: str, latent: bool, weights: str | None, device: str, amortised: bool = False) -> EpICLNet:
     """One network per model, weights and device, shared by every estimator: it holds up to 1 GB."""
-    key = (size, latent, weights, device)
+    key = (size, latent, weights, device, amortised)
     if key not in _NETS:
-        name = MODELS[size, latent]
-        _NETS[key] = EpICLNet(*load(resolve(name, size, weights), name, size), device)
+        name = AMORTISED[size] if amortised else MODELS[size, latent]
+        _NETS[key] = (AmortisedNet if amortised else EpICLNet)(*load(resolve(name, size, weights), name, size), device)
     return _NETS[key]
 
 
@@ -82,9 +82,9 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         rows only, which makes repeated predictions much faster. The cache takes memory on the device, growing with
         the number of training rows, of columns and of estimators.
     jitter : float, optional
-        Added to every covariance the head factorises. Default: the jitter the model was trained with, read from its
-        config; keep it. As in training, it scales with the mean variance of the block of query rows, so a row's law
-        depends very slightly (about the jitter, relative) on the other rows of its block.
+        Added to the covariance of the training rows before it is factorised, and to the variances of each test row.
+        Default: the jitter the model was trained with, read from its config; keep it. At a test row it scales with
+        that row's own variance, so a row's law does not depend on the rows predicted with it.
     device : str, optional
         "cuda" when available, else "cpu".
     weights : str, optional
@@ -100,9 +100,10 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
     query_batch_size : int, default=1024
         Test rows sent through the network together by predict, predict_std, predict_quantiles, predict_interval,
         predict_epistemic and predict_aleatoric. Without kv_cache, each pass reruns the network on all the training
-        rows, so a larger block is faster; memory grows with it (the covariance of the block is query_batch_size
-        squared). It does not change the predictions, up to the training jitter (about 1e-5 relative). ``sample_joint``
-        runs all its rows in one pass, since it needs the covariance between them.
+        rows, so a larger block is faster; memory grows with it. It does not change the predictions: a row's law
+        depends on the training rows and on that row alone, up to the float32 rounding of the network (a few 1e-6
+        of the labels' standard deviation). ``sample_joint`` runs all its rows in one pass, since it needs the
+        covariance between them.
 
     X: a numerical array or a pandas DataFrame; columns that are not numerical (strings, categories, booleans) are
     coded as ordinal codes learned at fit. Missing values (NaN, None) are allowed in X, at fit and at predict: the
@@ -134,6 +135,9 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         assert n_estimators >= 1, f"n_estimators must be at least 1, got {self.n_estimators}"
         assert int(self.n_draws) >= 1, f"n_draws must be at least 1, got {self.n_draws}"
         assert self.rff is None or int(self.rff) >= 1, f"rff must be None or a number of features, got {self.rff}"
+        amortised = bool(getattr(self, "amortised", False))
+        assert not amortised or (not self.latent and self.rff is None), \
+            "amortised: a plain model without rff (nothing is conditioned on the training rows)"
         self.encoder_ = TableEncoder().fit(X)
         if self.encoder_.columns_ is not None:
             self.feature_names_in_ = np.asarray(self.encoder_.columns_, dtype=object)
@@ -142,31 +146,40 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         assert len(X) == len(y) >= 2 and np.isfinite(y).all(), "need at least 2 rows and finite labels"
         t0 = time.time()
         self.n_features_in_ = X.shape[1]
-        self.X_ = X
+        self.X_ = X.astype(np.float32) if self._keeps_table() else None
         self.y_mean_, self.y_scale_ = float(y.mean()), max(float(y.std()), 1e-12)
         self.y_ = (y - self.y_mean_) / self.y_scale_
         self.device_ = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         # the parameters take effect here: a later set_params changes nothing until the next fit
         self.fit_ = dict(size=self.size, latent=bool(self.latent), weights=self.weights, n_draws=int(self.n_draws),
                          rff=self.rff and int(self.rff), seed=int(self.random_state),
-                         shared=bool(getattr(self, "shared_trunk", False)))
+                         shared=bool(getattr(self, "shared_trunk", False)) or amortised, amortised=amortised)
         self._cache, self.contexts_ = None, None
         with _threads(self.n_jobs):
-            self.views_ = Views(X, self.y_, n_estimators, self.fit_["seed"])
+            self.views_ = v = Views(X, self.y_, n_estimators, self.fit_["seed"], amortised)
             net = self._net()                                     # download / load now, not at the first predict
             self.jitter_ = net.config["train_jitter"] if self.jitter is None else self.jitter
-            if self.kv_cache:
-                self.contexts_ = [net.context(xc, s * self.y_, self.fit_["shared"])
-                                  for xc, s in zip(self.views_.xc, self.views_.sign)]
+            if self.kv_cache and amortised:
+                self.contexts_ = [net.context(*a) for a in zip(v.xc, v.yc, v.cat)]
+            elif self.kv_cache:
+                self.contexts_ = [net.context(xc, s * self.y_, self.fit_["shared"]) for xc, s in zip(v.xc, v.sign)]
         self._log(f"fit: {len(X)} rows, {self.views_.n} estimators{', context cached' if self.kv_cache else ''}", t0)
         return self
+
+    def _keeps_table(self) -> bool:
+        """Whether fit keeps the training table itself (X_): the views hold what the network reads of it."""
+        return False
+
+    def __getstate__(self) -> dict:
+        """Pickled without the last call's predictive laws."""
+        return {k: None if k == "_cache" else v for k, v in super().__getstate__().items()}
 
     def _log(self, msg: str, t0: float) -> None:
         if self.verbose:
             print(f"[EpICL] {msg} ({time.time() - t0:.1f} s)", flush=True)
 
     def _net(self) -> EpICLNet:
-        return _net(self.fit_["size"], self.fit_["latent"], self.fit_["weights"], self.device_)
+        return _net(self.fit_["size"], self.fit_["latent"], self.fit_["weights"], self.device_, self.fit_["amortised"])
 
     def _check(self, X) -> np.ndarray:
         check_is_fitted(self)
@@ -181,6 +194,14 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         net, bins = self._net(), self._net().config["warp_bins"]
         ctxs = self.contexts_ or [None] * self.views_.n
         out = []
+        if self.fit_["amortised"]:                                  # Kumo-Tabular's members, each with its own target
+            v = self.views_
+            for i, xq in enumerate(v.transform(b)):
+                d = net.law(v.xc[i], v.yc[i], xq, v.cat[i], self.jitter_, joint, ctxs[i])
+                d["q"] = (v.m + v.sd * v.sign[i] * d["q"]).sort(-1).values    # the member's quantiles, back to y
+                d["w"] = d["w"] / v.n
+                out.append(d)
+            return out
         for xc, s, xq, ctx in zip(self.views_.xc, self.views_.sign, self.views_.transform(b), ctxs):
             d = net.law(xc, s * self.y_, xq, self.jitter_, joint, self.fit_["n_draws"], self.fit_["rff"],
                         self.fit_["seed"], ctx, self.fit_["shared"])
@@ -466,6 +487,15 @@ class KumoEpiRegressor(_MarginalCopula):
         quantiles are averaged as Kumo-Tabular averages its estimators, and with ``kv_cache`` the marginals too run the
         test rows only. False: Kumo-Tabular runs whole a second time, by its own recipe and ensemble of
         ``n_estimators`` estimators, seeded by ``random_state`` too. This takes about one and a half times as long.
+    amortised : bool, default=False
+        The amortised copula: a head trained on Kumo-Tabular's frozen marginals to output the law of the ranks at the
+        test rows directly, instead of a process conditioned on the training rows. Each estimator runs the network
+        once on a member of Kumo-Tabular's recipe, fed exactly as Kumo-Tabular feeds it, so the marginals are
+        Kumo-Tabular's own for these estimators. No covariance of the training rows is factorised, which suits
+        large training sets: the cost is one pass of the network per estimator, and the head was trained on up to
+        60 000 rows. The copula is a t copula per estimator, whose degrees of freedom are read off the block of test
+        rows, so they vary slightly with ``query_batch_size``. ``shared_trunk`` is not used; ``latent`` and ``rff``
+        do not apply.
     The other parameters are those of EpICLRegressor; ``n_estimators`` sets both Kumo-Tabular's ensemble and EpICL's
     views (the paper reports 1 and 16).
     """
@@ -473,10 +503,14 @@ class KumoEpiRegressor(_MarginalCopula):
     def __init__(self, size: str = "large", latent: bool = False, n_estimators: int | None = None, n_draws: int = 32,
                  rff: int | None = None, kv_cache: bool = False, jitter: float | None = None, device: str | None = None,
                  weights: str | None = None, random_state: int = 0, n_jobs: int | None = None, verbose: bool = False,
-                 query_batch_size: int = 1024, shared_trunk: bool = True) -> None:
+                 query_batch_size: int = 1024, shared_trunk: bool = True, amortised: bool = False) -> None:
         super().__init__(size, latent, n_estimators, n_draws, rff, kv_cache, jitter, device, weights, random_state,
                          n_jobs, verbose, query_batch_size)
         self.shared_trunk = shared_trunk
+        self.amortised = amortised
+
+    def _keeps_table(self) -> bool:
+        return not (self.shared_trunk or self.amortised)             # Kumo-Tabular run whole reads the table itself
 
     def _quantiles(self, X_raw, X: np.ndarray) -> np.ndarray:
         return self._net().marginals(self.X_, self.y_, X, self.views_.n, self.fit_["seed"])

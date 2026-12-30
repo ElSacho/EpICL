@@ -57,6 +57,19 @@ training sets. The trunk runs once: Kumo-Tabular's own last layers and quantile 
 `shared_trunk=False` runs Kumo-Tabular whole a second time, with its own preprocessing of the table. It gives exactly
 the predictions of the Kumo-Tabular package and takes about one and a half times as long.
 
+`KumoEpiRegressor(amortised=True)` is the amortised copula, trained after the paper: its training details will be
+disclosed in a new version of the paper. Its head was trained on Kumo-Tabular's frozen marginals to output the law of
+the ranks at the test rows directly, instead of a process conditioned on the training rows. Each estimator runs the
+network once, fed exactly as Kumo-Tabular feeds it, so the mean, quantiles and intervals are those of the
+Kumo-Tabular package for the same estimators. No covariance of the training rows is factorised: the cost is one pass
+of the network per estimator, as for Kumo-Tabular itself. It comes in both sizes, without a latent variant.
+
+```python
+from epicl import KumoEpiRegressor
+
+model = KumoEpiRegressor(amortised=True).fit(X_train, y_train)
+```
+
 `EpiCopulaRegressor(marginals=model)` does the same for any other model. The model only has to give quantiles: an
 object with `predict_quantiles(X, alphas)`, or a function `f(X, alphas)`, returning an array of shape
 `(len(X), len(alphas))`. `fit` also fits it when it has a `fit` method (pass `fit_marginals=False` for a model that is
@@ -150,6 +163,8 @@ law and the split are for. Each one runs on a one-dimensional synthetic problem,
 The parameters take effect at `fit`. `EpiCopulaRegressor` adds `marginals`, `fit_marginals` and `n_quantiles`.
 `KumoEpiRegressor` adds `shared_trunk` (`True` by default): Kumo-Tabular's marginals are read off EpICL's pass of the
 trunk, so the network runs once and `kv_cache` covers the marginals too. `False` runs Kumo-Tabular whole a second time.
+It also adds `amortised` (`False` by default), the amortised copula: `latent`, `rff` and `shared_trunk` do not apply
+to it.
 
 ## Large training sets
 
@@ -166,6 +181,9 @@ training rows, 4096 features move the mean by about 0.01 predictive standard dev
 features move it by 0.02 and lower σ_e by up to 4%. The approximation biases the epistemic part downwards far from the
 training rows, more so with fewer features.
 
+`KumoEpiRegressor(amortised=True)` needs no `rff`: it conditions on nothing after the network, so it has no O(n³)
+step and no O(n²) matrix. Its head was trained on up to 60 000 training rows.
+
 ## Missing values
 
 A missing cell of `X` is left to the network, which treats it as Kumo-Tabular does: it reads the mean of the column
@@ -181,7 +199,9 @@ row's variance that belongs to the function gives σ_e and σ_a, by the law of t
 latent variable to the input of the retrained layers: fixed draws of it give as many processes, mixed by their evidence
 on the training rows. `KumoEpiRegressor` keeps the ranks of EpICL's joint law (its copula) and reads each row's value
 off Kumo-Tabular's own marginal, which Kumo-Tabular's last layers compute from the same pass of the trunk.
-`EpiCopulaRegressor` does the same with the marginals of any other model.
+`EpiCopulaRegressor` does the same with the marginals of any other model. The amortised copula skips the conditioning:
+a copy of Kumo-Tabular's last two layers, trained on the copula's likelihood with Kumo-Tabular's marginals frozen,
+outputs at the test rows the function's covariance, the noise and the degrees of freedom of a t copula.
 
 ## Reproducibility
 
@@ -191,8 +211,11 @@ off Kumo-Tabular's own marginal, which Kumo-Tabular's last layers compute from t
   With `shared_trunk=False`, Kumo-Tabular draws its own estimators on the model's device, so the marginals of
   `KumoEpiRegressor` then differ between CPU and GPU as they would between two values of `random_state`: by about
   0.02 predictive standard deviations on the mean with 8 estimators.
-- A row's law moves very slightly (about 1e-5 relative) with the other rows of its forward pass, because the training
-  jitter scales with the block's mean variance, as it did in training.
+- A row's marginal law depends on the training rows and on that row alone: the predictions do not change with
+  `query_batch_size` or with the rows passed together, up to the float32 rounding of the network (a few 1e-6 of
+  the labels' standard deviation on the mean).
+- The amortised copula reads its degrees of freedom off the block of test rows, so its split and its joint law move
+  slightly with `query_batch_size` and with the rows passed together. Its marginals do not.
 
 ## Weights and licences
 
